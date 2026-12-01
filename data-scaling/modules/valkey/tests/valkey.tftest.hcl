@@ -96,6 +96,13 @@ run "users" {
     error_message = "The user svp-lab-ds-kv-app is on."
   }
 
+  # The order ElastiCache stores and reads back: state, keys, channels, command rules (db= would go last). Any other
+  # order shows as a change on every plan.
+  assert {
+    condition     = aws_elasticache_user.app.access_string == "on ~svp:* ~key* resetchannels -@all +@read +@write +@connection -@dangerous +cluster|keyslot +cluster|nodes +cluster|shards +cluster|slots +cluster|info"
+    error_message = "The access string is written in the form ElastiCache stores, with no db= rule."
+  }
+
   assert {
     condition     = strcontains(aws_elasticache_user.app.access_string, "-@dangerous") && !strcontains(aws_elasticache_user.app.access_string, "~*") && !strcontains(aws_elasticache_user.app.access_string, "+@all")
     error_message = "The user reaches the lab's keys only, without the dangerous commands."
@@ -211,6 +218,28 @@ run "client_not_a_group" {
   }
 
   expect_failures = [var.client_security_group_id]
+}
+
+# The values the README names when the API of the Region refuses the defaults: both pass validation, and the
+# parameter groups follow the major.
+run "fallback_node_type_and_version" {
+  command = plan
+
+  variables {
+    node_type      = "cache.t4g.small"
+    engine_version = "8.1"
+  }
+
+  assert {
+    condition = alltrue([for g in [aws_elasticache_replication_group.cme, aws_elasticache_replication_group.cmd] :
+    g.engine_version == "8.1" && g.node_type == "cache.t4g.small"])
+    error_message = "Both groups take the version and the node type given."
+  }
+
+  assert {
+    condition     = aws_elasticache_parameter_group.this["cme"].family == "valkey8" && aws_elasticache_replication_group.cme.parameter_group_name == "svp-lab-ds-cme-valkey8"
+    error_message = "The parameter groups follow the major of the version."
+  }
 }
 
 run "node_type_not_allowed" {

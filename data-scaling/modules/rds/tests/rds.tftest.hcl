@@ -72,6 +72,22 @@ run "primary_and_replica" {
   }
 }
 
+# The values the README names when the API of the Region refuses the defaults: both pass validation and reach the
+# primary and the replica.
+run "fallback_class_and_major" {
+  command = plan
+
+  variables {
+    instance_class       = "db.t4g.small"
+    engine_major_version = "16"
+  }
+
+  assert {
+    condition     = aws_db_instance.primary.engine_version == "16" && aws_db_instance.primary.instance_class == "db.t4g.small" && aws_db_instance.replica.instance_class == "db.t4g.small"
+    error_message = "The primary takes the major given; primary and replica take the class given."
+  }
+}
+
 run "name_outside_the_lab" {
   command = plan
 

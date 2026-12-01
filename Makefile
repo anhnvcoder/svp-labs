@@ -110,12 +110,12 @@ GO := env GOTOOLCHAIN=local go
 .DEFAULT_GOAL := help
 
 .PHONY: help check tf-check fmt-check fmt validate tflint trivy test test-guard lock go-test lambda-build shellcheck script-test docs-check \
-	diagrams diagrams-check inventory inventory-check
+	aws-cmd-check diagrams diagrams-check inventory inventory-check
 
 help: ## List the targets
 	@grep -hE '^[a-zA-Z0-9_-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-16s %s\n", $$1, $$2}'
 
-check: docs-check diagrams-check inventory-check test-guard tf-check go-test shellcheck script-test ## Every static check of the repository
+check: docs-check diagrams-check inventory-check test-guard tf-check go-test shellcheck script-test aws-cmd-check ## Every static check of the repository
 
 tf-check: fmt-check validate tflint trivy test ## Every Terraform check on DIRS='<dir> ...' (default: the whole repository)
 
@@ -366,6 +366,10 @@ script-test: ## Run every */scripts/*-test.sh below DIRS (default: the repositor
 	  bash "$$f" >/dev/null || { echo "FAIL: script-test $$f (run bash $$f for its output)" >&2; exit 1; }; \
 	done
 
+# The aws commands a learner runs name their account and Region; scripts/aws-cmd-check.sh holds the rules.
+aws-cmd-check: ## Profile, --region, --no-cli-pager of each aws command below DIRS (default: all but drills/)
+	@$(GIVEN_DIRS); bash scripts/aws-cmd-check.sh "$$@"
+
 # Same pins and same recipe as the code repository's Makefile (svp-backend): markdownlint-cli2 with .markdownlint.yaml
 # (style), then lychee --offline --include-fragments (relative links and heading anchors; links to other sites are not
 # followed: the network is not stable and a check that depends on it fails for reasons outside the change), both from
@@ -378,6 +382,9 @@ script-test: ## Run every */scripts/*-test.sh below DIRS (default: the repositor
 MARKDOWNLINT_IMAGE := davidanson/markdownlint-cli2:v0.24.0@sha256:70ead7c0352d22d04bbe612cd96b54ec591538d8f4626cafe391bb2ecf3639ca
 # renovate: datasource=docker depName=lycheeverse/lychee
 LYCHEE_IMAGE := lycheeverse/lychee:0.24.2@sha256:e2d19e57cf6ab037026f20b8e449a1f30d9d7f81eef4194763aab2eab20bd28d
+# zsh reads :<letter> after $VAR as a history modifier and drops it without an error, so a command copied from a code
+# block must write ${VAR}: instead; the awk pass of svp-infra's docs-check flags $VAR: in fenced blocks but json ones.
+# It reads the same files as the tools: each DOCS glob becomes a :(glob) pathspec, whose **/ also matches no directory.
 # set -f keeps the globs of DOCS whole: the tools expand them (with **), sh does not and would drop the files at the top.
 DOCS ?=
 docs-check: ## markdownlint-cli2 + lychee --offline on the Markdown (DOCS='<files or globs>' narrows; pinned images, no network)
@@ -388,6 +395,19 @@ docs-check: ## markdownlint-cli2 + lychee --offline on the Markdown (DOCS='<file
 		$(MARKDOWNLINT_IMAGE) "$$@" || rc=1; \
 	env -u DOCKER_DEFAULT_PLATFORM docker run --rm --network none -v "$(CURDIR):/repo:ro" --workdir /repo \
 		$(LYCHEE_IMAGE) --offline --include-fragments "$$@" || rc=1; \
+	echo "zsh variable check: no \$$VAR: in fenced code blocks"; \
+	files=$$(set -f; set -- '*.md'; \
+	  [ -z '$(DOCS)' ] || { set --; for p in $(DOCS); do set -- "$$@" ":(glob)$$p"; done; }; \
+	  git ls-files --cached --others --exclude-standard -- "$$@" ':!:drills/svp-backend/' ':!:drills/svp-frontend/'); \
+	set --; for f in $$files; do case $$f in (*.md) [ -f "$$f" ] && set -- "$$@" "$$f";; esac; done; \
+	[ $$# -eq 0 ] || awk 'FNR == 1 { fence = "" } \
+	{ if (match($$0, /^[ \t]*(```+|~~~+)/)) { n = RLENGTH; m = substr($$0, 1, n); sub(/^[ \t]*/, "", m); \
+	    if (fence == "") { fence = m; data = substr($$0, n + 1) ~ /^[ \t]*json/; next } \
+	    if (substr(m, 1, 1) == substr(fence, 1, 1) && length(m) >= length(fence) \
+	        && substr($$0, n + 1) ~ /^[ \t]*$$/) { fence = ""; next } } \
+	  if (fence != "" && !data && $$0 ~ /\$$[A-Za-z_0-9]+:([^:]|$$)/) { \
+	    print FILENAME ":" FNR ": write $${VAR}: instead of $$VAR: (zsh modifier): " $$0; bad = 1 } } \
+	END { exit bad }' "$$@" || rc=1; \
 	exit $$rc
 
 # The recipe of the diagrams targets of svp-infra's Makefile, with the sources one directory down: each lab's diagrams

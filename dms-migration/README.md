@@ -9,8 +9,9 @@ chung: 7 chiến lược, MGN, DataSync, Snow, Migration Hub áp vào svp.
 | --- | --- |
 | Dựng | Một root ở `svp-stg`, `ap-southeast-1`: VPC on-prem có EC2 PostgreSQL 17, VPC peering, VPC phía AWS có DMS và RDS |
 | Trả lời | Full load mất bao lâu, CDC trễ bao nhiêu dưới tải, cutover dừng ghi bao lâu và bước nào chiếm phần lớn |
-| Phí | ~0,091 USD mỗi giờ khi dựng; ~0,33 USD mỗi buổi 3 giờ ([Chi phí](#chi-phí)) |
-| Thời gian | Ước tính, chưa đo: dựng ~25 phút, đo ~60 phút, gỡ và quét ~20 phút; ~1 giờ 45, trong buổi 3 giờ ([Chạy buổi](#chạy-buổi)) |
+| Phí | ~0,091 USD mỗi giờ khi dựng; ~0,38 USD mỗi buổi 3 giờ, gồm phần GuardDuty ([Chi phí](#chi-phí)) |
+| Thời gian | Ước tính, chưa đo: dựng ~25 phút, đo ~60 phút, gỡ và quét ~20 phút; ~1 giờ 45 ([Chạy buổi](#chạy-buổi)) |
+| Trần giờ | 2 giờ 45 phút từ mốc `session-start` (105 × 1,5 = 157,5, làm tròn lên 165 phút); **mốc gỡ** 145 phút: tới đó thì sang [Dọn dẹp](#dọn-dẹp) dù phép đo chưa xong ([Trần giờ và mốc gỡ][sc-cap]) |
 
 ## Câu hỏi
 
@@ -101,6 +102,24 @@ Lý do các lựa chọn:
   task này [N15].
 - **Role cấp account.** DMS tìm `dms-vpc-role` và `dms-cloudwatch-logs-role` theo đúng tên [N5]. Mục
   [Điều kiện trước](#điều-kiện-trước) kiểm chúng có sẵn chưa; role có sẵn thì bài không tạo và lượt gỡ không xoá.
+  Role do bài tạo mang tag `Lab = dms-migration` của provider; `scripts/sweep.sh` dựa vào tag đó để báo role bài tạo mà
+  lượt gỡ chưa xoá, và để yên role có sẵn.
+- **Qua rào của tổ chức.** RCP `data-perimeter` của `svp-infra` chặn S3, SQS, KMS, Secrets Manager, STS khi người gọi
+  ngoài tổ chức, khi gọi không TLS, và khi một dịch vụ gọi thay account (`aws:SourceAccount` có mặt) mà `aws:SourceOrgID`
+  không phải tổ chức của svp [N26]. DMS assume role `svp-lab-dms-secrets` qua service principal theo region: câu chặn
+  người gọi ngoài tổ chức bỏ qua service principal, và khi DMS gửi `aws:SourceAccount` thì AWS điền `aws:SourceOrgID` của
+  chính account [N27]. Rồi DMS đọc secret bằng phiên của role đó, trong tổ chức, qua TLS của VPC endpoint. Secret mã hoá
+  bằng key `aws/secretsmanager`, vốn đã đủ quyền cho người đọc secret [N28], nên role không cần quyền KMS. EC2 nguồn đọc
+  tham số SSM và secret đích bằng role của chính nó. Cùng kiểu luồng (dịch vụ assume role của account rồi đọc tài
+  nguyên) đã chạy ở stg: MediaConvert assume role có `aws:SourceAccount` ([`transcode/iam.tf`][infra-transcode-iam]).
+- **Plan lần hai không đổi gì.** AWS trả về đủ mọi setting của task, cả `Logging.CloudWatchLogGroup`,
+  `CloudWatchLogStream` do AWS điền; provider chỉ so các khoá code viết, nên mỗi khoá code viết phải là khoá AWS trả về
+  [N32]. Setting của endpoint nguồn nằm trong `postgres_settings`; connection attribute chỉ có
+  `secretsManagerEndpointOverride`, không lặp setting nào (một thuộc tính đặt ở cả hai nơi thì endpoint setting thắng
+  [N33]). `engine_version = "17"` của RDS là tiền tố: provider so nó với bản minor AWS chọn [N34]. Test
+  `run "forms_aws_keeps"` của `modules/dms/tests/dms.tftest.hcl` ghim dạng JSON của task; connection attribute chứa tên
+  DNS của VPC endpoint, chỉ có sau apply, nên test plan không ghim được nó. Dòng đổi nào vẫn còn ở bước 4 của
+  [Chạy buổi](#chạy-buổi) là lỗi code ([Lỗi apply đã biết](#lỗi-apply-đã-biết)).
 
 Mật khẩu và host:
 
@@ -146,17 +165,21 @@ Mật khẩu và host:
 
 ## Đo gì
 
+Bước 8–10 của [Chạy buổi](#chạy-buổi) chép output vào `measure.txt` của thư mục buổi (`tee -a`); mỗi dòng có nhãn, và
+giờ UTC nằm trong chính dòng đó hay ở dòng mốc của cùng lượt (mẫu `lag`, `T0`, `T1`). Sau buổi số chép từ đó vào phụ
+lục số đo của ADR kết luận ([Sau buổi](#sau-buổi)).
+
 Tải ghi: `pgload.sh start 40` ghi 40 câu mỗi giây vào nguồn, mỗi câu một transaction: hai lượt cộng `view_counts`, một
 `likes` mới, một `likes` bị xoá cho mỗi bốn câu. Dữ liệu mẫu của `setup`: 100 000 dòng `view_counts`, 500 000 dòng
 `likes`.
 
 | Số đo | Định nghĩa | Cách đo | Mong đợi |
 | --- | --- | --- | --- |
-| Thời gian full load | `FullLoadFinishDate` trừ `FullLoadStartDate` của task | `session.sh fullload` | Phút với 600 000 dòng; AWS không công bố số: đo |
-| Độ trễ CDC | Thời điểm dòng `heartbeat` thấy ở đích trừ thời điểm ghi ở nguồn, đo khi tải 40 câu mỗi giây đang chạy; cả hai mốc từ đồng hồ của EC2 nguồn | `session.sh run lag 30`: 30 mẫu, mỗi mẫu hỏi đích mỗi 0,2 s, in min, median, max, mean | Thấp trong điều kiện thường, có thể vọt lên vài phút khi nguồn ghi nặng [N13]; ghi lại median và max |
-| `CDCLatencySource`, `CDCLatencyTarget` | Metric `AWS/DMS` của task: khoảng cách từ sự kiện cuối đọc ở nguồn, và từ sự kiện cũ nhất chờ commit ở đích, tới giờ của instance DMS, đơn vị giây [N10] | `session.sh metrics 15`: max và trung bình 15 phút, chu kỳ 60 s | Cùng bậc với độ trễ heartbeat; target cao hơn source thì chậm ở phía đích [N10] |
-| Downtime cutover | Từ lúc dừng ghi ở nguồn (T0) tới lần ghi thành công đầu tiên ở đích (T1) | `session.sh cutover 900`: in T0, từng cổng kèm giây sau T0, T1 và `Downtime cutover` | Bằng tổng CDC rút hết, validation, đối chiếu và lần ghi đầu; ghi lại phần của từng bước |
-| Đối chiếu | Số dòng và checksum không phụ thuộc thứ tự (tổng 60 bit đầu của md5 mỗi dòng) từng bảng, hai phía | Trong cutover; riêng lẻ: `session.sh run compare` khi writer dừng | Khớp cả ba bảng |
+| Thời gian full load (s) | `FullLoadFinishDate` trừ `FullLoadStartDate` của task | `session.sh fullload` | Phút với 600 000 dòng; AWS không công bố số: đo |
+| Độ trễ CDC (ms) | Thời điểm dòng `heartbeat` thấy ở đích trừ thời điểm ghi ở nguồn, đo khi tải 40 câu mỗi giây đang chạy; cả hai mốc từ đồng hồ của EC2 nguồn | `session.sh run lag 30`: 30 mẫu, mỗi mẫu hỏi đích mỗi 0,2 s, in min, median, max, mean | Thấp trong điều kiện thường, có thể vọt lên vài phút khi nguồn ghi nặng [N13]; ghi lại median và max |
+| `CDCLatencySource`, `CDCLatencyTarget` (s) | Metric `AWS/DMS` của task: khoảng cách từ sự kiện cuối đọc ở nguồn, và từ sự kiện cũ nhất chờ commit ở đích, tới giờ của instance DMS, đơn vị giây [N10] | `session.sh metrics 15`: max và trung bình 15 phút, chu kỳ 60 s | Cùng bậc với độ trễ heartbeat; target cao hơn source thì chậm ở phía đích [N10] |
+| Downtime cutover (s) | Từ lúc dừng ghi ở nguồn (T0) tới lần ghi thành công đầu tiên ở đích (T1) | `session.sh cutover 900`: in T0, từng cổng kèm giây sau T0, T1 và `Downtime cutover` | Bằng tổng CDC rút hết, validation, đối chiếu và lần ghi đầu; ghi lại phần của từng bước |
+| Đối chiếu (số dòng, checksum) | Số dòng và checksum không phụ thuộc thứ tự (tổng 60 bit đầu của md5 mỗi dòng) từng bảng, hai phía | Trong cutover; riêng lẻ: `session.sh run compare` khi writer dừng | Khớp cả ba bảng |
 
 Sai số: độ trễ heartbeat là cận trên, lệch tới một chu kỳ hỏi (0,2 s) cộng thời gian mở kết nối TLS tới đích; một đồng
 hồ nên không có lệch đồng hồ. Metric CloudWatch có độ phân giải 60 s.
@@ -196,6 +219,9 @@ Tier không tính (DMS có 750 giờ `dms.t3.micro` mỗi tháng trong năm đ�
 | CloudWatch Logs nạp | GB | 0,70 | [P7] | 2026-11-17 |
 | CloudWatch Logs lưu | GB-tháng | 0,03 | [P7] | 2026-11-17 |
 | Tham số Parameter Store tier Standard | tham số | 0 | [P8] | 2026-11-17 |
+| GuardDuty RDS Protection, sự kiện đăng nhập | vCPU-tháng | 1,22 | [P10] | 2026-12-01 |
+| GuardDuty, sự kiện CloudTrail phân tích | 1 triệu event | 4,60 | [P10] | 2026-12-01 |
+| GuardDuty, VPC Flow Logs và DNS log phân tích (500 GB đầu mỗi tháng) | GB | 1,15 | [P10] | 2026-12-01 |
 
 Mỗi giờ khi mọi thứ chạy:
 
@@ -220,7 +246,13 @@ Mỗi buổi 3 giờ:
 | Log của task, ước dưới 50 MB nạp và lưu vài giờ | 0,05 × 0,70 | < 0,04 |
 | API Secrets Manager, dữ liệu qua endpoint | dưới 10 000 request; dưới 1 GB | < 0,02 |
 | Chuyển dữ liệu qua peering và giữa DMS, RDS, EC2 cùng AZ | 0 [N16], [P9] | 0 |
-| **Cộng mỗi buổi** | | **~0,33** |
+| GuardDuty | RDS 2 vCPU × 1,22 / 730 × 3 ≈ 0,01; giả định tới 5.000 sự kiện CloudTrail (apply, gỡ, lệnh của script) × 4,60 / 10⁶ ≈ 0,02; dưới 10 MB flow log và DNS log × 1,15 / GB ≈ 0,01 | < 0,05 |
+| **Cộng mỗi buổi** | | **~0,38** |
+
+Dòng GuardDuty là phí ẩn của nền tổ chức: GuardDuty bật mọi gói bảo vệ cho account thành viên, nên RDS đích kéo theo RDS
+Protection, gói đọc sự kiện đăng nhập của RDS for PostgreSQL [N29]; lệnh API và lưu lượng VPC của bài là nguồn nền tảng
+GuardDuty luôn đọc. EC2 nguồn không tính theo vCPU: tổ chức không để GuardDuty tự cài agent Runtime Monitoring lên EC2.
+Trong 30 ngày dùng thử đầu của account ở region thì phần này bằng 0 ([Phí ẩn của nền tổ chức][sc-hidden]).
 
 So đường DMS tới Secrets Manager: endpoint một AZ 0,013 USD mỗi giờ; IP công khai cho replication instance 0,005 nhưng
 fail control `DMS.1`; NAT Gateway 0,059. So DMS Serverless: ít nhất 0,122 mỗi giờ so với 0,032 của instance kèm lưu trữ.
@@ -239,16 +271,97 @@ fail control `DMS.1`; NAT Gateway 0,059. So DMS Serverless: ít nhất 0,122 m�
 
 - [ ] **Biến account:** `SVP_AWS_STG_ACCOUNT_ID` (12 số của `svp-stg`) export trong terminal, không ghi vào file nào. Script của bài
   (`session.sh`, `sweep.sh`) đọc nó để kiểm account.
+- [ ] **Trạng thái account** ([Trạng thái account trước buổi][sc-state]), trước khi tạo thư mục buổi. Không buổi nào
+  khác trong ngày UTC hôm nay, ở repo này và ở bản clone `svp-infra` (ở đây là `../infra`; clone ở chỗ khác thì đổi
+  đường dẫn):
+
+  ```sh
+  find .session -maxdepth 1 -name "*-$(date -u +%Y%m%d)T*"
+  (cd ../infra && find .session -maxdepth 1 -name "$(date -u +%Y%m%d)T*")
+  ```
+
+  - **Mong đợi:** không dòng nào (hay `No such file or directory`). Có dòng: account đã có buổi hôm nay, dời buổi sang
+    ngày UTC khác (Cost Explorer không tách được phí của hai buổi).
+
+  Account `svp-stg` sạch: sweep của đường chính, với biến account đã export theo
+  [Mở terminal](https://github.com/anhnvcoder/svp-infra/blob/main/docs/runbooks/session-stg.md#mở-terminal):
+
+  ```sh
+  (cd ../infra && aws/scripts/sweep.sh stg)
+  ```
+
+  - **Mong đợi:** exit 0; dòng `kept` là phần đường chính giữ giữa các buổi. Còn tài nguyên khác: không mở buổi, dọn
+    trước. Sweep này không đọc hai role `dms-*` cấp account, nên role có sẵn không làm nó đỏ.
+  - **Dán lại** dòng cuối.
+
+- [ ] **Quota.** Bài tiêu đáng kể một quota: hai VPC ở `ap-southeast-1` (mặc định 5 mỗi region [N30], đường chính và
+  VPC mặc định đã dùng một phần). Các quota khác (replication instance, DB instance, interface endpoint, peering, vCPU
+  on-demand cho một `t4g.micro`) bài dùng một hai đơn vị, xa mức mặc định. Khuôn ở [Trạng thái account trước
+  buổi][sc-state]; lệnh cuối đếm VPC đang có:
+
+  ```sh
+  code=$(AWS_PROFILE=anhnv-stg aws --no-cli-pager service-quotas list-aws-default-service-quotas \
+    --region ap-southeast-1 --service-code vpc \
+    --query "Quotas[?QuotaName=='VPCs per Region'].QuotaCode | [0]" --output text)
+  AWS_PROFILE=anhnv-stg aws --no-cli-pager service-quotas get-service-quota --region ap-southeast-1 \
+    --service-code vpc --quota-code "$code" --query 'Quota.[QuotaName,Value]' --output text
+  AWS_PROFILE=anhnv-stg aws --no-cli-pager ec2 describe-vpcs --region ap-southeast-1 --query 'length(Vpcs)' --output text
+  ```
+
+  - **Mong đợi:** `VPCs per Region` với một số, rồi số VPC đang có; hiệu của hai số ít nhất 2.
+    `NoSuchResourceException`: đọc mức mặc định bằng `get-aws-default-service-quota` thay `get-service-quota`.
+  - **Thiếu:** xin thêm ở console Service Quotas, chờ `APPROVED` rồi mới mở buổi.
+  - **Dán lại** hai dòng output.
+
+- [ ] **Loại instance và version** ([Kiểm loại instance và version][sc-types]). Mọi instance của bài nằm ở AZ đầu tiên
+  của region (theo tên) mà account thấy: lệnh đầu in AZ đó. Ba lệnh sau hỏi API đúng class, version bài dùng: DMS
+  `dms.t3.micro` engine 3.6.1, RDS for PostgreSQL 17 `db.t4g.micro` gp3, EC2 `t4g.micro`.
+
+  ```sh
+  AWS_PROFILE=anhnv-stg aws --no-cli-pager ec2 describe-availability-zones --region ap-southeast-1 \
+    --filters Name=state,Values=available Name=zone-type,Values=availability-zone \
+    --query 'sort(AvailabilityZones[].ZoneName)[0]' --output text
+  AWS_PROFILE=anhnv-stg aws --no-cli-pager dms describe-orderable-replication-instances --region ap-southeast-1 \
+    --query "OrderableReplicationInstances[?ReplicationInstanceClass=='dms.t3.micro'].[EngineVersion,join(',', AvailabilityZones)]" \
+    --output text
+  AWS_PROFILE=anhnv-stg aws --no-cli-pager rds describe-orderable-db-instance-options --region ap-southeast-1 \
+    --engine postgres --db-instance-class db.t4g.micro \
+    --query "OrderableDBInstanceOptions[?starts_with(EngineVersion, '17.') && StorageType=='gp3'].[EngineVersion,join(',', AvailabilityZones[].Name)]" \
+    --output text
+  AWS_PROFILE=anhnv-stg aws --no-cli-pager ec2 describe-instance-type-offerings --region ap-southeast-1 \
+    --location-type availability-zone --filters Name=instance-type,Values=t4g.micro \
+    --query 'InstanceTypeOfferings[].Location' --output text
+  ```
+
+  - **Mong đợi:** dòng đầu là một AZ, ví dụ `ap-southeast-1a`. Lệnh DMS có dòng `3.6.1` kèm AZ đó; lệnh RDS có ít nhất
+    một dòng `17.x` kèm AZ đó; lệnh EC2 in AZ đó. AWS không còn mở instance mới với engine DMS sau ngày "No new instance"
+    của bảng version [N31].
+  - **Thiếu:** ghi giá trị thay thế vào `dms-migration/terraform/dms.auto.tfvars` (tạo file nếu chưa có; git bỏ qua
+    `*.auto.tfvars`), rồi chạy lại lệnh với giá trị đó. Thêm dòng chỉ khi file chưa có đúng dòng đó
+    (`grep -qx '<dòng>' <file> || echo '<dòng>' >> <file>`): hai dòng cùng biến làm Terraform báo `Attribute redefined`; biến đã có
+    với giá trị khác thì sửa dòng đó. Mỗi biến một dòng, giá trị mà validation của module nhận:
+    `dms_engine_version = "3.6.<n>"` (bản 3.6 sau 3.6.1 mà lệnh DMS in), `dms_instance_class = "dms.t3.small"`,
+    `target_instance_class = "db.t4g.small"`, `source_instance_type = "t4g.nano"`. Class đổi thì phí mỗi giờ đổi theo
+    trang giá ở [Chi phí](#chi-phí). Không có giá trị thay thế ở AZ đầu (lệnh nào cũng thiếu AZ đó): không mở buổi; đổi
+    AZ là sửa module `network` bằng PR.
+  - **Dán lại** output của bốn lệnh.
+
+- [ ] **Plugin Session Manager:** không cần. `session.sh` điều khiển EC2 bằng Run Command (`ssm send-command`), không lệnh
+  nào của trang này mở `ssm start-session` ([Plugin Session Manager][sc-plugin]).
 - [ ] **Thư mục buổi** ([`terraform-commands.md`](../docs/terraform-commands.md#thư-mục-buổi)):
 
   ```sh
   export SVP_LAB_SESSION_DIR="$PWD/.session/dms-migration-$(date -u +%Y%m%dT%H%M%SZ)" && mkdir -p "$SVP_LAB_SESSION_DIR"
   ```
 
-- [ ] **Kiểm account** trước lệnh ghi đầu tiên. Dán lại output; nó phải bằng `$SVP_AWS_STG_ACCOUNT_ID`.
+- [ ] **Kiểm account** trước lệnh ghi đầu tiên; mốc `session-start` của [Mốc thời gian của buổi][sc-mark] chỉ ghi khi
+  lệnh đọc account exit 0. Dán lại output của lệnh đầu; nó phải bằng `$SVP_AWS_STG_ACCOUNT_ID`, khác thì dừng: profile
+  đăng nhập account khác.
 
   ```sh
-  AWS_PROFILE=anhnv-stg aws sts get-caller-identity --no-cli-pager --query Account --output text --region ap-southeast-1
+  AWS_PROFILE=anhnv-stg aws sts get-caller-identity --no-cli-pager --query Account --output text --region ap-southeast-1 \
+    && printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" session-start \
+      >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"
   ```
 
 - [ ] **Hai role cấp account của DMS và `dms.auto.tfvars`.** Mỗi lệnh in ARN của role khi role có sẵn, hay lỗi `NoSuchEntity` khi
@@ -262,14 +375,19 @@ fail control `DMS.1`; NAT Gateway 0,059. So DMS Serverless: ít nhất 0,122 m�
     --region ap-southeast-1
   ```
 
-  - Không role nào có: bỏ qua, không tạo `dms.auto.tfvars`. Bài tạo cả hai và lượt gỡ xoá cả hai.
-  - Có ít nhất một role: chép file mẫu thành file cá nhân (git bỏ qua `*.auto.tfvars`), rồi giữ đúng dòng của role đã có, mỗi dòng
-    giá trị `false`: `create_dms_vpc_role = false` khi có `dms-vpc-role`, `create_dms_logs_role = false` khi có
-    `dms-cloudwatch-logs-role`; xoá dòng của role chưa có. Bài không tạo và lượt gỡ không xoá role có sẵn.
+  - Không role nào có: bài tạo cả hai và lượt gỡ xoá cả hai. `dms.auto.tfvars` không được có dòng `create_dms_*`.
+  - Có ít nhất một role: thêm vào `dms-migration/terraform/dms.auto.tfvars` (mẫu ở `dms.auto.tfvars.example`) đúng dòng
+    của role đã có: dòng đầu khi có `dms-vpc-role`, dòng sau khi có `dms-cloudwatch-logs-role`. Bài không tạo và lượt gỡ
+    không xoá role có sẵn.
 
     ```sh
-    cp dms-migration/terraform/dms.auto.tfvars.example dms-migration/terraform/dms.auto.tfvars
+    f=dms-migration/terraform/dms.auto.tfvars
+    grep -qx 'create_dms_vpc_role = false' "$f" || echo 'create_dms_vpc_role = false' >> "$f"
+    grep -qx 'create_dms_logs_role = false' "$f" || echo 'create_dms_logs_role = false' >> "$f"
     ```
+
+  - File còn từ buổi trước: đọc lại (`cat dms-migration/terraform/dms.auto.tfvars`), giữ dòng `create_dms_*` khớp đúng
+    output hôm nay.
 
 - [ ] **Bundle CA RDS của region** vào biến terminal `RDS_CA`; DMS kiểm cert của đích theo nó. Dán lại số dòng `BEGIN CERTIFICATE`
   (lớn hơn 0). Terminal mới thì chạy lại lệnh này trước mọi lệnh `terraform` có `TF_VAR_rds_ca_bundle`.
@@ -287,6 +405,11 @@ Lệnh `terraform` theo khuôn của [`docs/terraform-commands.md`](../docs/terr
 account `svp-stg` bằng profile `anhnv-stg`. Thời gian ở tóm tắt là ước tính, chưa đo: apply ~15 phút (RDS và replication instance chiếm
 phần lớn) cộng vài phút chờ script boot; full load vài phút với 600 000 dòng; CDC chạy ít nhất 5 phút trước khi đo, lệnh `lag` ~1 phút;
 cutover tối đa 900 s mỗi cổng; gỡ ~15 phút cộng quét.
+
+Mốc của buổi ghi vào `timeline.tsv` của thư mục buổi ([Mốc thời gian của buổi][sc-mark]). Giữa các bước, xem đã qua bao
+nhiêu phút từ `session-start` bằng lệnh của [Trần giờ và mốc gỡ][sc-cap]: tới **mốc gỡ** 145 phút thì sang [Dọn
+dẹp](#dọn-dẹp) dù phép đo chưa xong, ghi số đo dở như vậy. Lệnh nào đỏ: tra [Lỗi apply đã biết](#lỗi-apply-đã-biết)
+trước khi chạy lại.
 
 1. **Init.** Root không có backend (state local); `init` chỉ tải provider theo lock file. Mong đợi `Terraform has been successfully
    initialized!`.
@@ -311,18 +434,25 @@ cutover tối đa 900 s mỗi cổng; gỡ ~15 phút cộng quét.
      role nào của DMS (inventory tính bài tạo cả hai). Mỗi role có sẵn, ghi `false` trong `dms.auto.tfvars`, bớt 2 tài nguyên (role
      và policy attachment của nó) khỏi `to add`.
    - **Dán lại** dòng `Plan:`.
-   - **Bẫy:** `No value for required variable` là thiếu `SVP_AWS_STG_ACCOUNT_ID` trong terminal. Lỗi validation của `rds_ca_bundle`
-     là `RDS_CA` rỗng: lấy lại bundle (mục Điều kiện trước).
+   - **Bẫy:** `Invalid value for variable` kèm `account_id must be the 12 digits of an AWS account id.` là
+     `SVP_AWS_STG_ACCOUNT_ID` chưa export trong terminal (Terraform nhận chuỗi rỗng) hay sai dạng. Kèm `rds_ca_bundle must be
+     the PEM bundle of RDS for ap-southeast-1.` là `RDS_CA` rỗng: lấy lại bundle (mục Điều kiện trước).
 
-3. **Apply** đúng file plan đã đọc. Mong đợi `Apply complete!`; dán lại dòng đó và output `replication_task_arn`.
+3. **Apply** đúng file plan đã đọc, giữa hai mốc `apply-start`, `apply-end`. Mong đợi `Apply complete!`; dán lại dòng đó
+   và output `replication_task_arn`. Đỏ giữa chừng: [Lỗi apply đã biết](#lỗi-apply-đã-biết), không chạy lại ngay.
 
    ```sh
+   printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" apply-start \
+     >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"
    AWS_PROFILE=anhnv-stg terraform -chdir=dms-migration/terraform apply -input=false dms-migration.tfplan \
-     && rm dms-migration/terraform/dms-migration.tfplan
+     && rm dms-migration/terraform/dms-migration.tfplan \
+     && printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" apply-end \
+         >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"
    ```
 
-4. **Plan lại**, không `-out`. Mong đợi `No changes. Your infrastructure matches the configuration.`; dòng đổi nào còn lại là lỗi code:
-   dừng, dán plan.
+4. **Plan lại**, không `-out`. Mong đợi `No changes. Your infrastructure matches the configuration.`; dòng đổi nào còn lại là lỗi code
+   (thuộc tính AWS lưu theo dạng khác code viết, ý "Plan lần hai không đổi gì" ở [Thiết kế](#thiết-kế)): không apply, dán
+   plan, đo tiếp.
 
    ```sh
    AWS_PROFILE=anhnv-stg \
@@ -359,23 +489,29 @@ cutover tối đa 900 s mỗi cổng; gỡ ~15 phút cộng quét.
 
    ```sh
    dms-migration/scripts/session.sh task status
-   dms-migration/scripts/session.sh fullload
+   dms-migration/scripts/session.sh fullload 2>&1 | tee -a "${SVP_LAB_SESSION_DIR:?}/measure.txt"
    ```
 
 9. **Độ trễ CDC dưới tải**, sau khi task ở CDC ít nhất 5 phút. Dán lại dòng `CDC lag over 30 samples` và hai dòng `CDCLatency...`.
    Lệnh `lag` mất khoảng một phút.
 
    ```sh
-   SVP_AWS_STG_ACCOUNT_ID=$SVP_AWS_STG_ACCOUNT_ID dms-migration/scripts/session.sh run lag 30
-   dms-migration/scripts/session.sh metrics 15
+   SVP_AWS_STG_ACCOUNT_ID=$SVP_AWS_STG_ACCOUNT_ID dms-migration/scripts/session.sh run lag 30 \
+     2>&1 | tee -a "${SVP_LAB_SESSION_DIR:?}/measure.txt"
+   dms-migration/scripts/session.sh metrics 15 2>&1 | tee -a "${SVP_LAB_SESSION_DIR:?}/measure.txt"
    ```
 
-10. **Cutover**, hạn mỗi cổng 900 s tính từ T0. Dán lại toàn bộ output: các dòng `T0`, `lag drained`, `validation:`, ba dòng
-    `compare`, `task stopping`, `T1`, `Downtime cutover`. Mã thoát 1 kèm `cutover aborted` nghĩa là một cổng không qua: writer đã
-    ghi lại vào nguồn, task vẫn chạy; dòng đó nói cổng nào.
+10. **Cutover**, hạn mỗi cổng 900 s tính từ T0; hết đo. Output về một lượt khi cutover xong (Run Command trả output lúc
+    lệnh kết thúc), và mốc `measure-end` chỉ ghi khi cutover exit 0. Dán lại toàn bộ output: các dòng `T0`, `lag drained`,
+    `validation:`, ba dòng `compare`, `task stopping`, `T1`, `Downtime cutover`. Mã thoát 1 kèm `cutover aborted` nghĩa là
+    một cổng không qua: writer đã ghi lại vào nguồn, task vẫn chạy; dòng đó nói cổng nào (cách xử lý ở
+    [Lỗi apply đã biết](#lỗi-apply-đã-biết)).
 
     ```sh
-    SVP_AWS_STG_ACCOUNT_ID=$SVP_AWS_STG_ACCOUNT_ID dms-migration/scripts/session.sh cutover 900
+    out=$(SVP_AWS_STG_ACCOUNT_ID=$SVP_AWS_STG_ACCOUNT_ID dms-migration/scripts/session.sh cutover 900 2>&1) \
+      && printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" measure-end \
+          >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"
+    printf '%s\n' "$out" | tee -a "${SVP_LAB_SESSION_DIR:?}/measure.txt"
     ```
 
 ```mermaid
@@ -409,10 +545,34 @@ sequenceDiagram
     W->>T: writer ghi tiếp vào đích
 ```
 
+### Lỗi apply đã biết
+
+Khuôn chung (apply đỏ giữa chừng, import trên state local) ở [Khi apply lỗi giữa
+chừng](../docs/terraform-commands.md#khi-apply-lỗi-giữa-chừng). Phần đã tạo vẫn tính tiền theo giờ, nên "sang gỡ" là
+[Dọn dẹp](#dọn-dẹp) ngay, không chờ mốc gỡ.
+
+| Lỗi | Nghĩa | Làm gì |
+| --- | --- | --- |
+| Plan: `Invalid value for variable` kèm `account_id must be the 12 digits of an AWS account id.`, hay `AWS account ID not allowed` | `SVP_AWS_STG_ACCOUNT_ID` chưa export (Terraform nhận chuỗi rỗng) hay sai dạng, hay profile đăng nhập account khác | Export đúng biến, kiểm account như [Điều kiện trước](#điều-kiện-trước), plan lại |
+| Plan: `Invalid value for variable` kèm `rds_ca_bundle must be the PEM bundle of RDS for ap-southeast-1.` | `RDS_CA` rỗng, thường do terminal mới | Lấy lại bundle như [Điều kiện trước](#điều-kiện-trước), plan lại |
+| `ExpiredToken`, `Error when retrieving token from sso` | Phiên SSO hết hạn | `aws sso login` như [Điều kiện trước](#điều-kiện-trước), chạy lại lệnh vừa đỏ |
+| Apply: `EntityAlreadyExists` ở `module.dms.aws_iam_role.vpc[0]` hay `module.dms.aws_iam_role.logs[0]` | Role cấp account đã có, mà `dms.auto.tfvars` thiếu dòng `create_dms_* = false` của nó | Thêm dòng như [Điều kiện trước](#điều-kiện-trước), plan lại; không import: role có sẵn không thuộc bài |
+| Apply: `is not configured properly` nhắc `dms-vpc-role`, ở `aws_dms_replication_subnet_group` hay `aws_dms_replication_instance` | Role vừa tạo chưa lan khắp IAM | Plan lại, apply lại một lần (phần đã tạo nằm trong state); lặp lại thì sang gỡ, dán lỗi |
+| Apply: lỗi của `module.dms.aws_dms_replication_instance.this` nhắc engine version hay instance class | Region, AZ không nhận giá trị của bài (lệnh kiểm loại instance chưa chạy hay API đổi) | Ghi giá trị thay thế như [Điều kiện trước](#điều-kiện-trước), plan lại, apply; không có giá trị thay thế thì sang gỡ |
+| Apply: `RDS does not support creating a DB instance with the following combination` ở `module.target_db.aws_db_instance.this` | `db.t4g.micro` với PostgreSQL 17 không có ở AZ của bài | `target_instance_class = "db.t4g.small"` như trên, plan lại, apply |
+| Apply: `Your requested instance type (t4g.micro) is not supported in your requested Availability Zone` | `t4g.micro` không có ở AZ của bài | `source_instance_type = "t4g.nano"` như trên, plan lại, apply |
+| `explicit deny in a service control policy` hay `in a resource control policy`, lúc apply hay lúc đo | Rào của tổ chức chặn một luồng (region, dịch vụ, principal; ý "Qua rào của tổ chức" ở [Thiết kế](#thiết-kế)) | Sang gỡ, dán đủ dòng lỗi: sửa ở `svp-infra` hay code của bài, buổi sau |
+| `already exists` ở tài nguyên `svp-lab-dms*` | Tài nguyên sót từ buổi trước, account không sạch | Sang gỡ; sweep của bài liệt kê chỗ sót, xoá rồi mở buổi khác |
+| Bước 4 còn dòng đổi, ví dụ `extra_connection_attributes` của `module.dms.aws_dms_endpoint.*` hay `replication_task_settings` | Lỗi code: thuộc tính AWS lưu theo dạng khác code viết | Không apply; dán plan, sửa bằng PR sau buổi; đo tiếp |
+| Bước 8: task `failed`, log `dms-tasks-svp-lab-dms` nhắc Secrets Manager hay secret | DMS không đọc được secret: VPC endpoint, role `svp-lab-dms-secrets` hay rào của tổ chức | Dán dòng `task status` và dòng log; sang gỡ, sửa bằng PR |
+| Bước 10: `cutover aborted` | Một cổng không qua trong 900 s; writer đã ghi lại vào nguồn, task vẫn chạy | Còn ít nhất 20 phút tới mốc gỡ thì chạy lại bước 10 một lần; không thì ghi dòng đó làm số đo dở và sang gỡ |
+| Tới mốc gỡ | Buổi chạm trần giờ | Sang gỡ, số đo dở ghi như vậy |
+
 ## Dọn dẹp
 
-Chạy đủ bốn bước trước khi kết thúc buổi, kể cả khi buổi dừng giữa chừng (apply lỗi giữa chừng: mục
-[Khi apply lỗi giữa chừng](../docs/terraform-commands.md#khi-apply-lỗi-giữa-chừng)).
+Chạy đủ năm bước trước khi kết thúc buổi, kể cả khi buổi dừng giữa chừng (apply lỗi giữa chừng: mục
+[Khi apply lỗi giữa chừng](../docs/terraform-commands.md#khi-apply-lỗi-giữa-chừng)). Bài có một root, nên không có thứ
+tự gỡ giữa các root; khuôn chung ở [Quét sót cuối buổi][sc-sweep].
 
 1. **Dừng writer, dừng task, gỡ slot replication ở nguồn:** slot còn lại giữ WAL từ điểm task dừng. Dán lại dòng `slots left: 0`.
    Task xoá trong lượt gỡ cũng gỡ slot do nó tạo [N1], nhưng chỉ khi DMS còn nối được nguồn.
@@ -421,11 +581,13 @@ Chạy đủ bốn bước trước khi kết thúc buổi, kể cả khi buổi
    SVP_AWS_STG_ACCOUNT_ID=$SVP_AWS_STG_ACCOUNT_ID dms-migration/scripts/session.sh cleanup
    ```
 
-2. **Plan gỡ**, đọc, rồi apply đúng file đó, cùng các biến như lúc dựng (lấy lại `RDS_CA` ở mục Điều kiện trước nếu terminal đã
-   đóng). RDS xoá không snapshot cuối, không backup; secret xoá ngay; nhóm log và role do bài tạo xoá cùng; role có sẵn trước buổi ở
-   lại.
+2. **Plan gỡ**, đọc, rồi apply đúng file đó, giữa hai mốc `destroy-start`, `destroy-end`, cùng các biến như lúc dựng (lấy lại
+   `RDS_CA` ở mục Điều kiện trước nếu terminal đã đóng). RDS xoá không snapshot cuối, không backup; secret xoá ngay; nhóm log
+   và role do bài tạo xoá cùng; role có sẵn trước buổi ở lại.
 
    ```sh
+   printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" destroy-start \
+     >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"
    AWS_PROFILE=anhnv-stg \
    TF_VAR_account_id="$SVP_AWS_STG_ACCOUNT_ID" \
    TF_VAR_rds_ca_bundle="$RDS_CA" \
@@ -439,42 +601,69 @@ Chạy đủ bốn bước trước khi kết thúc buổi, kể cả khi buổi
 
    ```sh
    AWS_PROFILE=anhnv-stg terraform -chdir=dms-migration/terraform apply -input=false dms-migration-destroy.tfplan \
-     && rm dms-migration/terraform/dms-migration-destroy.tfplan
+     && rm dms-migration/terraform/dms-migration-destroy.tfplan \
+     && printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" destroy-end \
+         >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"
    ```
 
    - **Mong đợi:** `Plan: 0 to add, 0 to change, N to destroy.`, N bằng số `to add` của bước 2 ở [Chạy buổi](#chạy-buổi); rồi
      `Destroy complete!`.
    - **Dán lại** dòng `Plan:` và dòng `Destroy complete!`.
 
-3. **Quét sót**, chỉ đọc, profile và region nằm trong script. Mong đợi mọi dòng `none` và `sweep: nothing left`; dòng `info` chỉ liệt
-   kê hai role DMS khi chúng có trước buổi. Có dòng `LEFT` thì xoá thứ đó rồi quét lại; dòng `ERROR` thường là phiên SSO hết hạn: đăng
-   nhập lại rồi quét lại. Dán lại toàn bộ output.
+3. **Quét sót của bài**, chỉ đọc, profile và region nằm trong script; script từ chối khi profile đăng nhập account khác
+   `SVP_AWS_STG_ACCOUNT_ID`. Mong đợi mọi dòng `none`, `sweep: nothing left`, exit 0. Dòng `info  account-wide DMS role …`
+   là role có trước buổi (không mang tag `Lab = dms-migration`), để yên. Có dòng `LEFT` thì xoá thứ đó rồi quét lại;
+   `LEFT  account-wide DMS role the lab created` là role bài tạo mà lượt gỡ chưa xoá: plan gỡ lại (bước 2). Dòng `ERROR`
+   thường là phiên SSO hết hạn: đăng nhập lại rồi quét lại. Dán lại toàn bộ output.
 
    ```sh
-   dms-migration/scripts/sweep.sh
+   SVP_AWS_STG_ACCOUNT_ID=$SVP_AWS_STG_ACCOUNT_ID dms-migration/scripts/sweep.sh
    ```
 
-4. **Xoá file của buổi** khi sweep sạch và số đo đã ghi (mục Sau buổi): state local và file plan còn sót (state không giữ mật khẩu nhờ
-   thuộc tính write-only, nhưng giữ account ID, ARN, IP và endpoint), rồi thư mục buổi. `dms.auto.tfvars` không giữ bí mật (cờ role,
-   `*_password_version` khi đã xoay mật khẩu): để lại; buổi sau dựng trên state trống nên version nào cũng tạo mật khẩu mới.
+4. **Quét sót của đường chính** cho account `svp-stg`: nó đọc mọi tài nguyên tag `Project=svp`, cả của bài. Khối chạy lại
+   sweep của bài rồi sweep của đường chính, và chỉ ghi mốc `sweep-ok` khi cả hai exit 0; một lượt còn liệt kê tài nguyên
+   thì xoá theo lệnh nó in rồi chạy lại khối. Dán lại dòng cuối của mỗi lượt.
+
+   ```sh
+   SVP_AWS_STG_ACCOUNT_ID=$SVP_AWS_STG_ACCOUNT_ID dms-migration/scripts/sweep.sh \
+     && (cd ../infra && aws/scripts/sweep.sh stg) \
+     && printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" sweep-ok \
+         >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"
+   ```
+
+5. **Xoá file Terraform của buổi** khi sweep sạch: state local và file plan còn sót (state không giữ mật khẩu nhờ thuộc tính
+   write-only, nhưng giữ account ID, ARN, IP và endpoint). Thư mục buổi giữ tới bước cuối của [Sau buổi](#sau-buổi).
+   `dms.auto.tfvars` không giữ bí mật (cờ role, giá trị thay thế, `*_password_version` khi đã xoay mật khẩu): để lại; buổi
+   sau dựng trên state trống nên version nào cũng tạo mật khẩu mới.
 
    ```sh
    rm -f dms-migration/terraform/terraform.tfstate dms-migration/terraform/terraform.tfstate.backup \
      dms-migration/terraform/*.tfplan
-   rm -rf "${SVP_LAB_SESSION_DIR:?}"
    ```
 
 ## Sau buổi
 
 Không viết kết luận vào trang này trước buổi. Sau buổi:
 
-- **Số đo cần ghi**, kèm mốc UTC mà script in: thời gian full load (bước 8 của [Chạy buổi](#chạy-buổi)); median, max của độ trễ CDC
-  và max, trung bình của `CDCLatencySource`, `CDCLatencyTarget` (bước 9); downtime cutover cùng số giây của từng cổng: CDC rút hết,
-  validation, đối chiếu, lần ghi đầu (bước 10); kết quả đối chiếu ba bảng.
+- **Số đo cần ghi**, từ `measure.txt` của thư mục buổi, kèm mốc UTC mà script in: thời gian full load (bước 8 của [Chạy
+  buổi](#chạy-buổi)); median, max của độ trễ CDC và max, trung bình của `CDCLatencySource`, `CDCLatencyTarget` (bước 9);
+  downtime cutover cùng số giây của từng cổng: CDC rút hết, validation, đối chiếu, lần ghi đầu (bước 10); kết quả đối
+  chiếu ba bảng.
+- **Thời gian của buổi:** dán `timeline.tsv` của thư mục buổi; phút dựng (`apply-start` → `apply-end`), đo, gỡ
+  (`destroy-start` → `destroy-end`) thay số ước tính ở hàng `Thời gian` của bảng tóm tắt và tính lại trần giờ, mốc gỡ.
+- **Phí thật**, 24–48 giờ sau buổi, theo [Đo phí thật][sc-cost] với `SVP_AWS_STG_ACCOUNT_ID` (terminal mới thì export lại
+  `SVP_LAB_SESSION_DIR` đúng thư mục của buổi: ngày của buổi lấy từ tên nó). Cộng các dòng, trừ phí giữ mỗi ngày của
+  `svp-stg`, so với ~0,38 USD mỗi buổi của [Chi phí](#chi-phí); dòng GuardDuty tách riêng (phí ẩn).
 - **Trang so sánh:** thêm số đo vào dòng AWS DMS của [`docs/migration-strategies.md`](docs/migration-strategies.md) khi số đổi cách
   chọn ở đó.
-- **ADR mới ở `svp-backend`** nhận kết luận: đường chuyển một database vào RDS của svp và downtime chấp nhận được; README này thêm mục
-  kết luận trỏ tới ADR đó.
+- **ADR mới ở `svp-backend`** nhận kết luận: đường chuyển một database vào RDS của svp và downtime chấp nhận được, với
+  `measure.txt`, `timeline.tsv` và phí thật ở phụ lục số đo; README này thêm mục kết luận trỏ tới ADR đó.
+- **Xoá thư mục buổi**, bước cuối cùng: chỉ khi `measure.txt`, `timeline.tsv` và phí thật đã chép vào phụ lục số đo của ADR
+  (buổi trả tiền không đo lại được).
+
+  ```sh
+  rm -rf "${SVP_LAB_SESSION_DIR:?}"
+  ```
 
 ## Ôn SAP-C03
 
@@ -622,13 +811,13 @@ DMS lỗi thay vì server dừng [N1], [N25].
 
 ## Kiểm offline
 
-Chạy từ gốc repo, không chạm AWS (hai test script cần `jq` trên máy):
+Chạy từ gốc repo, không chạm AWS (test script cần `jq` trên máy):
 
 ```sh
 make tf-check DIRS=dms-migration
 make shellcheck DIRS=dms-migration
-bash dms-migration/scripts/pgload-test.sh
-bash dms-migration/scripts/session-test.sh
+make script-test DIRS=dms-migration
+make aws-cmd-check DIRS=dms-migration
 make docs-check DOCS='dms-migration/**/*.md'
 make diagrams-check NAMES=dms-migration
 make lock DIRS=dms-migration  # only when the root changes its providers
@@ -637,7 +826,7 @@ make lock DIRS=dms-migration  # only when the root changes its providers
 ## Tham chiếu
 
 - `terraform/`: root, provider `ap-southeast-1`, `allowed_account_ids`, tag mặc định, user data của EC2 nguồn
-  (`user-data.sh.tftpl`), `dms.auto.tfvars.example` cho role DMS có sẵn.
+  (`user-data.sh.tftpl`), `dms.auto.tfvars.example` cho role DMS có sẵn, biến class và version thay thế.
 - `modules/network/`: VPC có một subnet public (vai on-prem) hay hai subnet private không route ra ngoài (phía AWS).
 - `modules/peering/`: VPC peering và route tới dải của phía bên kia.
 - `modules/source-db/`: EC2 PostgreSQL nguồn, IMDSv2, không SSH, tham số SSM mật khẩu, role của cutover.
@@ -651,7 +840,7 @@ make lock DIRS=dms-migration  # only when the root changes its providers
   `scripts/session-test.sh`.
 - [`docs/inventory.md`](docs/inventory.md): tài nguyên root tạo trên account trống, sinh bằng `make inventory`.
 - `../docs/diagrams/dms-migration/overview.d2`: sơ đồ của mục Thiết kế, sinh SVG bằng `make diagrams`.
-- `scripts/sweep.sh`: quét sót, chỉ đọc.
+- `scripts/sweep.sh`: quét sót, chỉ đọc, sau khi kiểm account; `scripts/sweep-test.sh`.
 - Tên và tag mà script tra cứu: tag `Lab = dms-migration`, tiền tố `svp-lab-dms`; tag `Name` của EC2
   `svp-lab-dms-source`; RDS `svp-lab-dms-target`; replication instance và task `svp-lab-dms`; endpoint
   `svp-lab-dms-source`, `svp-lab-dms-target`; secret `svp-lab-dms-source`, `svp-lab-dms-target`; tham số
@@ -721,6 +910,30 @@ Tài liệu đọc 2026-11-17.
 - [N25] PostgreSQL 17, Replication settings (`max_slot_wal_keep_size`, `wal_sender_timeout`; đọc 2026-11-22):
   <https://www.postgresql.org/docs/17/runtime-config-replication.html>
 
+Tài liệu đọc 2026-12-01:
+
+- [N26] AWS Organizations, Resource control policies (RCP áp cho S3, SQS, KMS, Secrets Manager, STS…):
+  <https://docs.aws.amazon.com/organizations/latest/userguide/orgs_manage_policies_rcps.html>
+- [N27] IAM, AWS global condition context keys, `aws:SourceOrgID` (có trong request khi service principal gọi thay một
+  account thành viên của tổ chức):
+  <https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_condition-keys.html>
+- [N28] Secrets Manager, Authentication and access control ("The AWS managed key `aws/secretsmanager` automatically has
+  the correct permissions"): <https://docs.aws.amazon.com/secretsmanager/latest/userguide/auth-and-access.html>
+- [N29] GuardDuty RDS Protection (sự kiện đăng nhập của RDS for PostgreSQL):
+  <https://docs.aws.amazon.com/guardduty/latest/ug/rds-protection.html>
+- [N30] Amazon VPC quotas (`VPCs per Region`, mặc định 5):
+  <https://docs.aws.amazon.com/vpc/latest/userguide/amazon-vpc-limits.html>
+- [N31] AWS DMS release notes, bảng ngày của các version (3.6.1: "No new instance date" TBD):
+  <https://docs.aws.amazon.com/dms/latest/userguide/CHAP_ReleaseNotes.html>
+- [N32] Provider `hashicorp/aws` 6.73.0, so `replication_task_settings` chỉ trên các khoá cấu hình viết, bỏ
+  `CloudWatchLogGroup`, `CloudWatchLogStream`:
+  <https://github.com/hashicorp/terraform-provider-aws/blob/v6.73.0/internal/service/dms/task_settings_json.go>
+- [N33] AWS DMS console, Extra connection attributes ("If the same attribute is set in both endpoint settings and extra
+  connection attributes, endpoint settings take precedence"):
+  <https://docs.aws.amazon.com/help-panel/dms/latest/console/create-endpoint-endpoint-ecas.html>
+- [N34] Provider `hashicorp/aws`, `aws_db_instance`, `engine_version` (tiền tố version khi bật tự nâng minor,
+  `engine_version_actual`): <https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/db_instance>
+
 Giá đọc 2026-11-17 (file Price List bulk công khai, trang giá):
 
 - [P1] AmazonRDS `ap-southeast-1`:
@@ -741,3 +954,17 @@ Giá đọc 2026-11-17 (file Price List bulk công khai, trang giá):
 - [P8] AWS Systems Manager pricing (Parameter Store): <https://aws.amazon.com/systems-manager/pricing/>
 - [P9] AWS Database Migration Service pricing (chuyển dữ liệu cùng AZ, Free Tier, DCU):
   <https://aws.amazon.com/dms/pricing/>
+- [P10] AmazonGuardDuty `ap-southeast-1`, đọc 2026-12-01 (usage type `APS1-PaidRDSvCPUMonitored`,
+  `APS1-PaidEventsAnalyzed`, `APS1-PaidEventsAnalyzed-Bytes`):
+  <https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonGuardDuty/current/ap-southeast-1/index.json>; GuardDuty
+  pricing: <https://aws.amazon.com/guardduty/pricing/>
+
+[sc-state]: ../docs/session-checks.md#trạng-thái-account-trước-buổi
+[sc-types]: ../docs/session-checks.md#kiểm-loại-instance-và-version
+[sc-plugin]: ../docs/session-checks.md#plugin-session-manager
+[sc-mark]: ../docs/session-checks.md#mốc-thời-gian-của-buổi
+[sc-cap]: ../docs/session-checks.md#trần-giờ-và-mốc-gỡ
+[sc-sweep]: ../docs/session-checks.md#quét-sót-cuối-buổi
+[sc-cost]: ../docs/session-checks.md#đo-phí-thật
+[sc-hidden]: ../docs/session-checks.md#phí-ẩn-của-nền-tổ-chức
+[infra-transcode-iam]: https://github.com/anhnvcoder/svp-infra/blob/main/aws/modules/transcode/iam.tf

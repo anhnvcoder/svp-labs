@@ -125,6 +125,51 @@ AWS_PROFILE=anhnv-stg terraform -chdir=multi-region-dr/terraform apply -input=fa
    cục bộ cho việc này.
 4. Gỡ lỗi giữa chừng cũng vậy: plan `-destroy` lại cùng root chỉ còn phần chưa xoá. Không xoá file state khi plan `-destroy` còn liệt kê
    tài nguyên: mất state thì Terraform không còn biết tài nguyên đó, chỉ còn cách xoá tay.
+5. Apply lại báo tài nguyên đã có (`already exists`, `already associated`, `ConflictException`): lượt đỏ trước đã tạo hay gắn một phần
+   tài nguyên ở AWS nhưng state chưa ghi, nên lượt sau tạo lại từ đầu. Đưa tài nguyên đang có vào state theo mục
+   [Import tài nguyên đã có](#import-tài-nguyên-đã-có), không xoá tay.
+
+Bảng "Lỗi apply đã biết" của mỗi bài nói lỗi nào sửa rồi plan lại, lỗi nào import, lỗi nào sang gỡ ngay; trần giờ và mốc gỡ của buổi ở
+[Kiểm buổi](session-checks.md#trần-giờ-và-mốc-gỡ).
+
+### Import tài nguyên đã có
+
+Ví dụ của buổi stg: apply đỏ giữa chừng đã gắn 8 trong 9 secret SCRAM vào cluster MSK; lượt sau báo `already associated` ở association.
+Import association (id là ARN cluster) rồi plan lại cho ra `will be updated in-place`, gắn nốt secret còn thiếu. Lab đi cùng đường,
+với khối `import` trong một file tạm của root thay lệnh `terraform import`: plan cho đọc phần import cùng mọi thay đổi khác trước khi
+ghi state, theo cùng khuôn `plan -out`, `show`, `apply` ([T5]).
+
+Mục lỗi của bảng "Lỗi apply đã biết" trong README bài có một khối đặt hai biến: `addr` (địa chỉ tài nguyên trong state) và `id` (đọc
+bằng lệnh `aws` chỉ đọc). Chạy khối đó, rồi ghi file tạm `import.tf` vào root (ví dụ root `multi-region-dr/terraform`):
+
+```sh
+printf 'import {\n  to = %s\n  id = "%s"\n}\n' "${addr:?}" "${id:?}" > multi-region-dr/terraform/import.tf
+cat multi-region-dr/terraform/import.tf
+```
+
+- **Mong đợi:** khối `import` có đúng địa chỉ và id của bài, id không rỗng.
+
+Plan, đọc, apply đúng file plan như [Khuôn lệnh](#khuôn-lệnh), rồi xoá file tạm:
+
+```sh
+AWS_PROFILE=anhnv-stg \
+TF_VAR_account_id="$SVP_AWS_STG_ACCOUNT_ID" \
+  terraform -chdir=multi-region-dr/terraform plan -input=false -out=multi-region-dr.tfplan
+AWS_PROFILE=anhnv-stg terraform -chdir=multi-region-dr/terraform show -no-color multi-region-dr.tfplan \
+  > "$SVP_LAB_SESSION_DIR/multi-region-dr-import-plan.txt"
+grep -E '^\s*# .* (will|must) be|^Plan:' "$SVP_LAB_SESSION_DIR/multi-region-dr-import-plan.txt"
+```
+
+```sh
+AWS_PROFILE=anhnv-stg terraform -chdir=multi-region-dr/terraform apply -input=false multi-region-dr.tfplan \
+  && rm multi-region-dr/terraform/multi-region-dr.tfplan multi-region-dr/terraform/import.tf
+```
+
+- **Mong đợi:** `# <địa chỉ> will be imported`, có khi kèm `will be updated in-place` cho phần còn thiếu; dòng `Plan:` có `1 to
+  import`; phần lượt đỏ chưa tạo là `will be created`; không `destroyed`, không `must be replaced`.
+- **Dừng, không apply** khi plan báo `Cannot import non-existent remote object` (id sai hay tài nguyên đã mất) hay có `replace`, `destroy`:
+  dán các dòng trên để hỏi.
+- File `import.tf` chỉ sống tới khi apply xong (`rm` ở lệnh apply): nó giữ id thật của account, không commit.
 
 ## Khoá state local
 
@@ -160,6 +205,7 @@ phím `q`. Luật cho lệnh `aws` của lab:
 - [T3] HashiCorp, [`terraform force-unlock`](https://developer.hashicorp.com/terraform/cli/commands/force-unlock): "Local state files
   cannot be unlocked by another process".
 - [T4] HashiCorp, [State locking](https://developer.hashicorp.com/terraform/language/state/locking).
+- [T5] HashiCorp, [Import existing resources](https://developer.hashicorp.com/terraform/language/import).
 
 [t2-lock]: https://github.com/hashicorp/terraform/blob/main/internal/states/statemgr/filesystem_lock_unix.go
 [t2-fs]: https://github.com/hashicorp/terraform/blob/main/internal/states/statemgr/filesystem.go

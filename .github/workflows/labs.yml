@@ -49,7 +49,7 @@ jobs:
       - run: make tflint
         env:
           GITHUB_TOKEN: ${{ github.token }}
-      - run: make trivy test shellcheck script-test
+      - run: make trivy test shellcheck script-test aws-cmd-check
       - run: make inventory-check
 
   go:

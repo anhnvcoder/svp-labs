@@ -80,6 +80,12 @@ resource "aws_db_instance" "this" {
   tags = {
     Name = var.name
   }
+
+  # A cross-Region replica copies its source before it is available, which may outlast the provider's 40-minute
+  # default; a create that times out leaves the instance tainted, and the next plan would replace it.
+  timeouts {
+    create = "90m"
+  }
 }
 
 # Lives in the destination Region, as RDS requires; destroying it stops the replication but keeps the replicated

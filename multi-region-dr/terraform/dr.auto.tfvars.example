@@ -1,0 +1,6 @@
+# Lines of dr.auto.tfvars (not committed), only for a value the API of a Region refused before the session: the
+# prerequisites of README.md add the line it names. Without the file, the lab takes the defaults of variables.tf.
+primary_bastion_zone    = "ap-southeast-1b"
+dr_bastion_zone         = "us-east-1b"
+db_instance_class       = "db.t4g.small"
+db_engine_major_version = "16"

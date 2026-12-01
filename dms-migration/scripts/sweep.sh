@@ -80,10 +80,23 @@ list "CloudWatch log groups of the task" aws_ logs describe-log-groups --log-gro
   --query 'logGroups[].logGroupName' --output text
 list "IAM roles" aws_ iam list-roles --output text --query "Roles[?starts_with(RoleName, '$lab-')].RoleName"
 
-# Account-wide roles under the names DMS requires: the destroy removes them only when the lab created them.
+# Account-wide roles under the names DMS requires. One the lab created carries its Lab tag and goes with the destroy;
+# one without that tag was in the account before the session and stays.
 if roles=$(aws_ iam list-roles --output text \
   --query "Roles[?RoleName=='dms-vpc-role' || RoleName=='dms-cloudwatch-logs-role'].RoleName"); then
-  echo "info  account-wide DMS roles (expected only when they were there before the session): $(tr '\t' ' ' <<<"$roles")"
+  roles=$(tr '\t' '\n' <<<"$roles" | grep -v -e '^None$' -e '^$' || true)
+  [ -n "$roles" ] || echo "none  account-wide DMS roles"
+  for role in $roles; do
+    if ! tag=$(aws_ iam list-role-tags --role-name "$role" --query "Tags[?Key=='Lab'].Value" --output text); then
+      echo "ERROR tags of account-wide DMS role $role"
+      failed=1
+    elif [ "$tag" = dms-migration ]; then
+      printf 'LEFT  account-wide DMS role the lab created\n%s\n' "$role"
+      found=1
+    else
+      echo "info  account-wide DMS role $role, no tag Lab=dms-migration: in the account before the session, kept"
+    fi
+  done
 else
   echo "ERROR account-wide DMS roles"
   failed=1

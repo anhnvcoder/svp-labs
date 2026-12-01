@@ -51,3 +51,28 @@ variable "target_password_version" {
     error_message = "target_password_version must be a whole number of at least 1."
   }
 }
+
+# Values the session checks against the API of the Region before the plan; the modules validate the replacements.
+variable "dms_engine_version" {
+  description = "Engine version of the DMS replication instance: 3.6.1, or a later 3.6 release when the API of the Region no longer offers 3.6.1."
+  type        = string
+  default     = "3.6.1"
+}
+
+variable "dms_instance_class" {
+  description = "Class of the DMS replication instance: dms.t3.micro, or dms.t3.small when the zone of the lab does not offer it."
+  type        = string
+  default     = "dms.t3.micro"
+}
+
+variable "target_instance_class" {
+  description = "Class of the RDS target: db.t4g.micro, or db.t4g.small when the zone of the lab does not offer it for PostgreSQL 17."
+  type        = string
+  default     = "db.t4g.micro"
+}
+
+variable "source_instance_type" {
+  description = "Instance type of the on-premises stand-in: t4g.micro, or t4g.nano when the zone of the lab does not offer it."
+  type        = string
+  default     = "t4g.micro"
+}

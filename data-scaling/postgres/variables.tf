@@ -41,3 +41,27 @@ variable "password_version" {
     error_message = "password_version must be a whole number of at least 1."
   }
 }
+
+variable "aurora_instance_class" {
+  description = "Class of the Aurora writer and reader. Change it only when the API of the Region does not offer db.t4g.medium with the version the cluster takes (checked in the README before the session): db.t4g.large."
+  type        = string
+  default     = "db.t4g.medium"
+}
+
+variable "aurora_engine_major_version" {
+  description = "Major version of Aurora PostgreSQL; the cluster takes its newest minor. Change it only when the API of the Region does not offer that minor for the class (checked in the README before the session): 16."
+  type        = string
+  default     = "17"
+}
+
+variable "rds_instance_class" {
+  description = "Class of the RDS primary, its standby and the replica. Change it only when the API of the Region does not offer db.t4g.micro with 17 (checked in the README before the session): db.t4g.small."
+  type        = string
+  default     = "db.t4g.micro"
+}
+
+variable "rds_engine_major_version" {
+  description = "Major version of PostgreSQL of the RDS primary; the replica follows it. Change it only when the API of the Region does not offer 17 for the class (checked in the README before the session): 16."
+  type        = string
+  default     = "17"
+}

@@ -22,16 +22,18 @@ module "primary_network" {
   source    = "../modules/network"
   providers = { aws = aws.primary }
 
-  name       = "${local.lab}-primary"
-  cidr_block = "10.65.0.0/20"
+  name        = "${local.lab}-primary"
+  cidr_block  = "10.65.0.0/20"
+  public_zone = var.primary_bastion_zone
 }
 
 module "dr_network" {
   source    = "../modules/network"
   providers = { aws = aws.dr }
 
-  name       = "${local.lab}-dr"
-  cidr_block = "10.65.16.0/20"
+  name        = "${local.lab}-dr"
+  cidr_block  = "10.65.16.0/20"
+  public_zone = var.dr_bastion_zone
 }
 
 module "db_secret" {
@@ -89,6 +91,8 @@ module "primary_db" {
   vpc_id                   = module.primary_network.vpc_id
   subnet_ids               = module.primary_network.db_subnet_ids
   client_security_group_id = module.primary_bastion.security_group_id
+  instance_class           = var.db_instance_class
+  engine_major_version     = var.db_engine_major_version
   db_name                  = local.db_name
   master_username          = local.db_user
   master_password          = ephemeral.aws_secretsmanager_random_password.master.random_password
@@ -110,6 +114,7 @@ module "dr_db" {
   vpc_id                   = module.dr_network.vpc_id
   subnet_ids               = module.dr_network.db_subnet_ids
   client_security_group_id = module.dr_bastion.security_group_id
+  instance_class           = var.db_instance_class
   replicate_source_db      = module.primary_db.arn
   replicate_backups        = true
   replicate_backups_from   = module.primary_db.arn

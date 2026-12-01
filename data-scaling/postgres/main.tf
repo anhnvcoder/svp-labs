@@ -72,10 +72,12 @@ module "aurora" {
     { loader = module.loader.security_group_id },
     var.proxy ? { proxy = module.rds_proxy[0].security_group_id } : {},
   )
-  db_name          = local.db_name
-  master_username  = local.db_user
-  master_password  = local.master_password
-  password_version = var.password_version
+  instance_class       = var.aurora_instance_class
+  engine_major_version = var.aurora_engine_major_version
+  db_name              = local.db_name
+  master_username      = local.db_user
+  master_password      = local.master_password
+  password_version     = var.password_version
 }
 
 module "rds" {
@@ -86,6 +88,8 @@ module "rds" {
   vpc_id                   = module.network.vpc_id
   subnet_ids               = module.network.data_subnet_ids
   client_security_group_id = module.loader.security_group_id
+  instance_class           = var.rds_instance_class
+  engine_major_version     = var.rds_engine_major_version
   db_name                  = local.db_name
   master_username          = local.db_user
   master_password          = local.master_password

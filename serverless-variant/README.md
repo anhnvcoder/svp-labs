@@ -9,7 +9,8 @@ chi phí mỗi triệu event, rồi so với đường EKS của svp ở [`docs/
 | Dựng | Một root ở `svp-stg`, `ap-southeast-1`, không VPC: API Gateway → SQS → Lambda → DynamoDB; S3 → EventBridge → Step Functions |
 | Trả lời | Hai luồng của svp làm serverless thì được, mất gì: độ trễ, đếm đúng một lần, đường lỗi, chi phí mỗi triệu event so với EKS |
 | Phí | Theo lượng dùng, không theo giờ dựng: trần ~1,4 USD mỗi giờ khi endpoint bị gọi liên tục; ~0,2 USD mỗi buổi ([Chi phí](#chi-phí)) |
-| Thời gian | Ước tính, chưa đo: dựng ~10 phút, đo ~50 phút, gỡ và quét ~10 phút; ~70 phút, trong buổi 2 giờ ([Chạy buổi](#chạy-buổi)) |
+| Thời gian | Ước tính, chưa đo: dựng ~10 phút, đo ~50 phút, gỡ và quét ~10 phút; ~70 phút ([Chạy buổi](#chạy-buổi)) |
+| Trần giờ | 1 giờ 45 phút từ mốc `session-start` (70 × 1,5 = 105 phút); **mốc gỡ** 95 phút: tới đó thì sang [Dọn dẹp](#dọn-dẹp) dù phép đo chưa xong ([Trần giờ và mốc gỡ][sc-cap]) |
 
 ## Câu hỏi
 
@@ -90,6 +91,13 @@ Lý do các lựa chọn:
   lỗi `EventBridge.FailedEntry` [N28].
 - **Không VPC, không CMK.** Mọi dịch vụ của bài là endpoint công khai của AWS; bucket SSE-S3, hàng đợi SSE-SQS, bảng
   và log group khoá của dịch vụ. trivy chỉ báo HIGH một chỗ (CMK của bucket), bỏ qua có lý do tại resource.
+- **Qua rào của tổ chức.** RCP `data-perimeter` của `svp-infra` chặn S3, SQS, KMS, Secrets Manager, STS khi người gọi
+  ngoài tổ chức, khi gọi không TLS, và khi một dịch vụ gọi thay account (`aws:SourceAccount` có mặt) mà
+  `aws:SourceOrgID` không phải tổ chức của svp [N38]. Mọi luồng của bài qua được: API Gateway, Lambda, Step Functions,
+  EventBridge assume role của chính account, nên AWS điền `aws:SourceOrgID` của account đó [N39]; hàm đọc SQS và người
+  học ghi S3 bằng role trong tổ chức; policy `tls_only` của hàng đợi, bucket chỉ có `Deny`. Cùng kiểu luồng (EventBridge
+  gửi SQS, MediaConvert assume role có `aws:SourceAccount`) đã chạy ở stg ([`transcode/events.tf`][infra-events]). Log
+  delivery, EventBridge, DynamoDB, Lambda, Step Functions không nằm trong RCP.
 
 ### Ghi một lượt xem
 
@@ -134,16 +142,19 @@ sequenceDiagram
 
 ## Đo gì
 
-`scripts/measure.sh` in mỗi số kèm đơn vị và mốc UTC; test của nó là `scripts/measure-test.sh`.
+`scripts/measure.sh` in mỗi số kèm đơn vị và mốc UTC; test của nó là `scripts/measure-test.sh`. Bước 7–13 của [Chạy
+buổi](#chạy-buổi) chép output vào `measure.txt` của thư mục buổi (`tee -a`), mỗi dòng có nhãn và giờ UTC; sau
+buổi số chép từ đó vào phụ lục số đo của ADR kết luận và vào [`docs/eks-vs-serverless.md`](docs/eks-vs-serverless.md)
+([Sau buổi](#sau-buổi)).
 
 | Số đo | Định nghĩa | Cách đo | Mong đợi |
 | --- | --- | --- | --- |
-| Độ trễ API | p50, p95, p99 của `http_req_duration` k6 cho `POST /videos/{id}/views`, từ máy người học, tải hằng 20 request/s trong 5 phút trên mười video | `measure.sh load` (k6 từ image ghim digest như `K6_IMAGE` của `svp-backend`) | AWS không công bố; ngưỡng tham chiếu p99 < 150 ms (SLO feed của svp, không phải SLO của route này); mọi request 202 |
-| Độ trễ đầu-cuối | `EndToEndLatencyMs`: từ `SentTimestamp` của message tới lúc `counter` ghi xong, một dòng EMF mỗi lượt được cộng [N23] | `measure.sh e2e 15` (p50, p95, p99 của metric trong 15 phút) | Khoảng cửa sổ gom 1 s cộng thời gian ghi; svp chấp nhận số lượt xem trễ tối đa ~1 phút ([architecture §2](https://github.com/anhnvcoder/svp-backend/blob/main/docs/architecture.md#2-ràng-buộc-và-yêu-cầu-phi-chức-năng)) |
-| Lượt trùng bị bỏ | Gửi hai lần cùng body, cùng `event_id` thẳng vào hàng đợi, như SQS giao lại | `measure.sh duplicate`: chờ riêng hai message vừa gửi, tới khi `views` của video là 1 và log của `counter` ghi một trong hai là `duplicate view skipped`; hạn chờ cộng một visibility timeout cho bản bị xung đột transaction rồi giao lại | `views` của video bằng 1; `DuplicatesSkipped` tăng 1 |
-| Đường thất bại của state machine | Upload `uploads/<uuid>.txt` (đuôi sai) cạnh `uploads/<uuid>.mp4` | `measure.sh transcode` | `.mp4`: `transcode.completed`; `.txt`: `transcode.failed` mang `errorMessage`, execution `FAILED`, task `Transcode` chạy một lần (không `Retry`) |
-| Id sai dạng | `POST /videos/not-a-uuid/views` | Bước 7 của [Chạy buổi](#chạy-buổi) | 202; sau 5 lần nhận (~5 × 181 s) ở DLQ [N10] |
-| Chi phí mỗi triệu event | Tổng (lượng dùng × đơn giá) chia số lượt đếm, lượng dùng lấy từ CloudWatch trong cửa sổ đo | `measure.sh e2e` in số request API, invocation và thời lượng trung bình của Lambda, message SQS, nhận rỗng, WRU của DynamoDB; tính theo bảng ở mục Chi phí | Gần ước tính ~7,8 USD (mục Chi phí); lệch nhiều thì tìm khoản lệch |
+| Độ trễ API (ms) | p50, p95, p99 của `http_req_duration` k6 cho `POST /videos/{id}/views`, từ máy người học, tải hằng 20 request/s trong 5 phút trên mười video | `measure.sh load` (k6 từ image ghim digest như `K6_IMAGE` của `svp-backend`) | AWS không công bố; ngưỡng tham chiếu p99 < 150 ms (SLO feed của svp, không phải SLO của route này); mọi request 202 |
+| Độ trễ đầu-cuối (ms) | `EndToEndLatencyMs`: từ `SentTimestamp` của message tới lúc `counter` ghi xong, một dòng EMF mỗi lượt được cộng [N23] | `measure.sh e2e 15` (p50, p95, p99 của metric trong 15 phút) | Khoảng cửa sổ gom 1 s cộng thời gian ghi; svp chấp nhận số lượt xem trễ tối đa ~1 phút ([architecture §2](https://github.com/anhnvcoder/svp-backend/blob/main/docs/architecture.md#2-ràng-buộc-và-yêu-cầu-phi-chức-năng)) |
+| Lượt trùng bị bỏ (số lượt) | Gửi hai lần cùng body, cùng `event_id` thẳng vào hàng đợi, như SQS giao lại | `measure.sh duplicate`: chờ riêng hai message vừa gửi, tới khi `views` của video là 1 và log của `counter` ghi một trong hai là `duplicate view skipped`; hạn chờ cộng một visibility timeout cho bản bị xung đột transaction rồi giao lại | `views` của video bằng 1; `DuplicatesSkipped` tăng 1 |
+| Đường thất bại của state machine (loại event, trạng thái execution) | Upload `uploads/<uuid>.txt` (đuôi sai) cạnh `uploads/<uuid>.mp4` | `measure.sh transcode` | `.mp4`: `transcode.completed`; `.txt`: `transcode.failed` mang `errorMessage`, execution `FAILED`, task `Transcode` chạy một lần (không `Retry`) |
+| Id sai dạng (số message ở DLQ) | `POST /videos/not-a-uuid/views` | Bước 7 (gửi), 13 (đếm) của [Chạy buổi](#chạy-buổi) | 202; sau 5 lần nhận (~5 × 181 s) ở DLQ [N10] |
+| Chi phí mỗi triệu event (USD) | Tổng (lượng dùng × đơn giá) chia số lượt đếm, lượng dùng lấy từ CloudWatch trong cửa sổ đo | `measure.sh e2e` in số request API, invocation và thời lượng trung bình của Lambda, message SQS, nhận rỗng, WRU của DynamoDB; tính theo bảng ở mục Chi phí | Gần ước tính ~7,8 USD (mục Chi phí); lệch nhiều thì tìm khoản lệch |
 
 ## Tài nguyên
 
@@ -176,6 +187,9 @@ Free Tier không tính. Buổi tính 2 giờ. Bài không có tài nguyên tính
 | S3 PUT | 1.000 request | 0,005 | [P8] | 2026-11-17 |
 | Kinesis Data Streams provisioned (không dựng, để so) | shard-giờ | 0,0184 | [P9] | 2026-11-17 |
 | Kinesis PUT payload unit 25 KB (không dựng, để so) | 1 triệu unit | 0,0195 | [P9] | 2026-11-17 |
+| GuardDuty S3 Protection, S3 data event phân tích (500 triệu đầu mỗi tháng) | 1 triệu event | 1,16 | [P10] | 2026-12-01 |
+| GuardDuty Lambda Protection, log mạng của Lambda (500 GB đầu mỗi tháng) | GB | 1,15 | [P10] | 2026-12-01 |
+| GuardDuty, sự kiện CloudTrail phân tích | 1 triệu event | 4,60 | [P10] | 2026-12-01 |
 
 Một triệu lượt xem, **ước tính từ đơn giá** (giả định ghi rõ; buổi đo thay bằng số thật):
 
@@ -209,7 +223,13 @@ Mỗi buổi 2 giờ (ba lượt k6 tới 20 request/s × 5 phút và các phép
 | Poll rỗng của Lambda trên SQS | giả định tới 10 request mỗi giây cả buổi: 72.000 × 0,40 / 10⁶ | 0,03 |
 | Metric EMF | 2 metric × 0,30 / 730 × 2 giờ | < 0,01 |
 | Step Functions, EventBridge, S3, Logs của transcode | vài chục execution, mỗi cái 4 transition | < 0,01 |
+| GuardDuty | giả định tới 5.000 sự kiện CloudTrail (apply, gỡ, lệnh đo) × 4,60 / 10⁶; vài chục S3 data event; log mạng của vài nghìn invocation dưới 1 MB | < 0,03 |
 | **Cộng mỗi buổi** | | **~0,2** |
+
+Dòng GuardDuty là phí ẩn của nền tổ chức: GuardDuty bật mọi gói bảo vệ cho account thành viên, nên bucket upload kéo
+theo S3 Protection, hai hàm kéo theo Lambda Protection, cả hàm không dùng VPC [N40]; trong 30 ngày dùng thử đầu của
+account ở region thì bằng 0 ([Phí ẩn của nền tổ chức][sc-hidden]). Hàng đợi, bảng, API, state machine không thuộc gói
+nào.
 
 Rủi ro: endpoint không xác thực, ai có URL đều gọi được trong lúc buổi chạy; trần ~1,4 USD mỗi giờ ở trên, hết khi
 destroy. Không đăng URL ở đâu.
@@ -228,14 +248,62 @@ destroy. Không đăng URL ở đâu.
   ```
 
 - [ ] **Biến account:** `SVP_AWS_STG_ACCOUNT_ID` (12 số của `svp-stg`) export trong terminal, không ghi vào file nào.
+- [ ] **Trạng thái account** ([Trạng thái account trước buổi][sc-state]), trước khi tạo thư mục buổi. Không buổi nào
+  khác trong ngày UTC hôm nay, ở repo này và ở bản clone `svp-infra` (ở đây là `../infra`; clone ở chỗ khác thì đổi
+  đường dẫn):
+
+  ```sh
+  find .session -maxdepth 1 -name "*-$(date -u +%Y%m%d)T*"
+  (cd ../infra && find .session -maxdepth 1 -name "$(date -u +%Y%m%d)T*")
+  ```
+
+  - **Mong đợi:** không dòng nào (hay `No such file or directory`). Có dòng: account đã có buổi hôm nay, dời buổi sang
+    ngày UTC khác (Cost Explorer không tách được phí của hai buổi).
+
+  Account `svp-stg` sạch: sweep của đường chính, với biến account đã export theo
+  [Mở terminal](https://github.com/anhnvcoder/svp-infra/blob/main/docs/runbooks/session-stg.md#mở-terminal):
+
+  ```sh
+  (cd ../infra && aws/scripts/sweep.sh stg)
+  ```
+
+  - **Mong đợi:** exit 0; dòng `kept` là phần đường chính giữ giữa các buổi. Còn tài nguyên khác: không mở buổi, dọn
+    trước.
+  - **Dán lại** dòng cuối.
+
+- [ ] **Quota.** Bài chỉ tiêu đáng kể concurrency của Lambda: event source mapping bắt đầu 5 lô song song và scale theo
+  hàng đợi [N14]; mặc định của account 1.000 [N41]. Các quota khác (bảng, hàng đợi, REST API, state machine, bus, rule)
+  bài dùng một hai đơn vị, xa mức mặc định. Khuôn ở [Trạng thái account trước buổi][sc-state]:
+
+  ```sh
+  code=$(AWS_PROFILE=anhnv-stg aws --no-cli-pager service-quotas list-aws-default-service-quotas \
+    --region ap-southeast-1 --service-code lambda \
+    --query "Quotas[?QuotaName=='Concurrent executions'].QuotaCode | [0]" --output text)
+  AWS_PROFILE=anhnv-stg aws --no-cli-pager service-quotas get-service-quota --region ap-southeast-1 \
+    --service-code lambda --quota-code "$code" --query 'Quota.[QuotaName,Value]' --output text
+  ```
+
+  - **Mong đợi:** `Concurrent executions` và một số ≥ 10 (20 request/s của k6 cần vài lô song song).
+    `NoSuchResourceException`: đọc mức mặc định bằng `get-aws-default-service-quota` thay `get-service-quota`.
+  - **Dưới 10:** xin thêm ở console Service Quotas, chờ `APPROVED` rồi mới mở buổi. Khác 1.000 thì buổi vẫn chạy, nhưng
+    ghi số đó cùng số đo của buổi: mục Giới hạn của [`docs/eks-vs-serverless.md`](docs/eks-vs-serverless.md) tính trần
+    scale theo mặc định.
+  - **Dán lại** dòng output.
+
+- [ ] **Loại instance và version** ([Kiểm loại instance và version][sc-types]): bài không có loại instance, node, class
+  hay version engine. Runtime `provided.al2023` arm64 của Lambda, Step Functions Standard với JSONata, DynamoDB
+  on-demand không có API chỉ đọc liệt kê theo region; rủi ro nằm ở bảng [Lỗi apply đã biết](#lỗi-apply-đã-biết).
+- [ ] **Plugin Session Manager:** không cần, bài không mở `ssm start-session`.
 - [ ] **Thư mục buổi** ([`terraform-commands.md`](../docs/terraform-commands.md#thư-mục-buổi)):
 
   ```sh
   export SVP_LAB_SESSION_DIR="$PWD/.session/serverless-variant-$(date -u +%Y%m%dT%H%M%SZ)" && mkdir -p "$SVP_LAB_SESSION_DIR"
   ```
 
-- [ ] **Build hai hàm trước `plan`.** `archive_file` của root đọc `build/<tên>/bootstrap` ngay lúc `plan`, nên thiếu bước này thì
-  plan dừng ở lỗi đọc file. Mong đợi hai dòng `lambda-build counter`, `lambda-build transcode`; dán lại cả hai.
+- [ ] **Build hai hàm trước `plan`.** `archive_file` của root đọc `build/<tên>/bootstrap` ngay lúc `plan`; thư mục
+  `build/` không commit, nên clone mới hay quên bước này thì plan đỏ ở `Archive creation error`, `could not archive
+  missing file: …/build/counter/bootstrap`. Mong đợi hai dòng `lambda-build counter`, `lambda-build transcode`; dán lại
+  cả hai.
 
   ```sh
   make lambda-build
@@ -249,11 +317,19 @@ Lệnh `terraform` theo khuôn của [`docs/terraform-commands.md`](../docs/terr
 account `svp-stg` bằng profile `anhnv-stg`. Thời gian ở tóm tắt là ước tính từ các lần chờ trong bước: k6 5 phút, chờ metric 5 phút,
 DLQ ít nhất 15 phút (chạy song song các bước 8–12), thử trùng tối đa 180 s cộng một visibility timeout 181 s.
 
-1. **Kiểm account** trước lệnh ghi đầu tiên. Dán lại output; nó phải bằng `$SVP_AWS_STG_ACCOUNT_ID`.
+Mốc của buổi ghi vào `timeline.tsv` của thư mục buổi ([Mốc thời gian của buổi][sc-mark]). Giữa các bước, xem đã qua bao
+nhiêu phút từ `session-start` bằng lệnh của [Trần giờ và mốc gỡ][sc-cap]: tới **mốc gỡ** 95 phút thì sang [Dọn
+dẹp](#dọn-dẹp) dù phép đo chưa xong, ghi số đo dở như vậy. Lệnh nào đỏ: tra [Lỗi apply đã biết](#lỗi-apply-đã-biết)
+trước khi chạy lại.
+
+1. **Kiểm account** trước lệnh ghi đầu tiên; mốc `session-start` chỉ ghi khi lệnh đọc account exit 0. Dán lại output của
+   lệnh đầu; nó phải bằng `$SVP_AWS_STG_ACCOUNT_ID`, khác thì dừng: profile đăng nhập account khác.
 
    ```sh
    AWS_PROFILE=anhnv-stg aws sts get-caller-identity --no-cli-pager --query Account --output text \
-     --region ap-southeast-1
+     --region ap-southeast-1 \
+     && printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" session-start \
+         >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"
    ```
 
 2. **Init.** Root không có backend (state local); `init` chỉ tải provider theo lock file. Mong đợi `Terraform has been successfully
@@ -278,17 +354,23 @@ DLQ ít nhất 15 phút (chạy song song các bước 8–12), thử trùng t�
      inventory dùng id giả cùng dạng.
    - **Dán lại** dòng `Plan:`.
    - **Bẫy:** lỗi của `data.archive_file` nhắc tới `build/<tên>/bootstrap` là chưa `make lambda-build` (mục Điều kiện trước).
-     `No value for required variable` là thiếu `SVP_AWS_STG_ACCOUNT_ID` trong terminal.
+     `Invalid value for variable` kèm `account_id must be the 12 digits of an AWS account id.` là `SVP_AWS_STG_ACCOUNT_ID`
+     chưa export trong terminal (Terraform nhận chuỗi rỗng) hay sai dạng.
 
-4. **Apply** đúng file plan đã đọc. Mong đợi `Apply complete!`; dán lại dòng đó.
+4. **Apply** đúng file plan đã đọc, giữa hai mốc `apply-start`, `apply-end`. Mong đợi `Apply complete!`; dán lại dòng
+   đó. Đỏ giữa chừng: [Lỗi apply đã biết](#lỗi-apply-đã-biết), không chạy lại ngay.
 
    ```sh
+   printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" apply-start \
+     >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"
    AWS_PROFILE=anhnv-stg terraform -chdir=serverless-variant/terraform apply -input=false serverless-variant.tfplan \
-     && rm serverless-variant/terraform/serverless-variant.tfplan
+     && rm serverless-variant/terraform/serverless-variant.tfplan \
+     && printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" apply-end \
+         >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"
    ```
 
-5. **Plan lại**, không `-out`. Mong đợi `No changes. Your infrastructure matches the configuration.`; dòng đổi nào còn lại là lỗi code:
-   dừng, dán plan.
+5. **Plan lại**, không `-out`. Mong đợi `No changes. Your infrastructure matches the configuration.`; dòng đổi nào còn
+   lại là lỗi code (thuộc tính AWS lưu theo dạng khác code viết): không apply, dán plan.
 
    ```sh
    AWS_PROFILE=anhnv-stg \
@@ -306,28 +388,27 @@ DLQ ít nhất 15 phút (chạy song song các bước 8–12), thử trùng t�
      --key "{\"pk\":{\"S\":\"video#$VIDEO\"}}" --query 'Item.views.N' --output text
    ```
 
-7. **Id sai dạng.** Gửi một id sai dạng; nó đi hết 5 lần nhận trong khi các bước sau chạy. `curl` in `202`. Chạy lệnh thứ hai sau ít
-   nhất 15 phút (sau bước 12 là vừa): nó in `1` (một message ở DLQ). Dán lại cả hai.
+7. **Id sai dạng.** Gửi một id sai dạng; nó đi hết 5 lần nhận trong khi các bước sau chạy, rồi bước 13 đếm nó ở DLQ. Mong
+   đợi `invalid id request: http 202 at <giờ UTC>`. Dán lại dòng đó.
 
    ```sh
-   curl -s -o /dev/null -w '%{http_code}\n' -X POST "${URL/\{id\}/not-a-uuid}"
-   AWS_PROFILE=anhnv-stg aws sqs get-queue-attributes --no-cli-pager --region ap-southeast-1 \
-     --queue-url "$(AWS_PROFILE=anhnv-stg aws sqs get-queue-url --no-cli-pager --region ap-southeast-1 \
-       --queue-name svp-lab-sls-views-dlq --query QueueUrl --output text)" \
-     --attribute-names ApproximateNumberOfMessages --query Attributes.ApproximateNumberOfMessages --output text
+   CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST "${URL/\{id\}/not-a-uuid}")
+   printf 'invalid id request: http %s at %s\n' "$CODE" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+     | tee -a "${SVP_LAB_SESSION_DIR:?}/measure.txt"
    ```
 
 8. **Độ trễ API.** k6 20 request/s trong 5 phút. Dán lại các dòng `api latency`, `requests`.
 
    ```sh
-   serverless-variant/scripts/measure.sh load "$URL" 20 5m
+   serverless-variant/scripts/measure.sh load "$URL" 20 5m 2>&1 | tee -a "${SVP_LAB_SESSION_DIR:?}/measure.txt"
    ```
 
 9. **Độ trễ đầu-cuối và lượng dùng.** Chờ 5 phút sau lượt k6 rồi chạy. Dán lại toàn bộ output; tìm `end-to-end latency`, rồi các dòng
    đếm dùng cho chi phí mỗi triệu event.
 
    ```sh
-   SVP_AWS_STG_ACCOUNT_ID=$SVP_AWS_STG_ACCOUNT_ID serverless-variant/scripts/measure.sh e2e 15
+   SVP_AWS_STG_ACCOUNT_ID=$SVP_AWS_STG_ACCOUNT_ID serverless-variant/scripts/measure.sh e2e 15 \
+     2>&1 | tee -a "${SVP_LAB_SESSION_DIR:?}/measure.txt"
    ```
 
 10. **Lượt trùng.** Dán lại dòng `views of video ...: 1 (expected 1), message ... skipped as a duplicate`. Dòng `counted 2 times`
@@ -335,36 +416,89 @@ DLQ ít nhất 15 phút (chạy song song các bước 8–12), thử trùng t�
     phải đếm trùng: đọc log group `/aws/lambda/svp-lab-sls-counter`.
 
     ```sh
-    SVP_AWS_STG_ACCOUNT_ID=$SVP_AWS_STG_ACCOUNT_ID serverless-variant/scripts/measure.sh duplicate
+    SVP_AWS_STG_ACCOUNT_ID=$SVP_AWS_STG_ACCOUNT_ID serverless-variant/scripts/measure.sh duplicate \
+      2>&1 | tee -a "${SVP_LAB_SESSION_DIR:?}/measure.txt"
     ```
 
 11. **Hai đường của state machine.** Dán lại hai dòng `uploads/...: transcode.completed`, `transcode.failed (...)`.
 
     ```sh
-    SVP_AWS_STG_ACCOUNT_ID=$SVP_AWS_STG_ACCOUNT_ID serverless-variant/scripts/measure.sh transcode
+    SVP_AWS_STG_ACCOUNT_ID=$SVP_AWS_STG_ACCOUNT_ID serverless-variant/scripts/measure.sh transcode \
+      2>&1 | tee -a "${SVP_LAB_SESSION_DIR:?}/measure.txt"
     ```
 
 12. **Lịch sử execution lỗi.** Task `Transcode` chỉ một lần `TaskFailed` (không thử lại `InvalidInput`), execution `FAILED` với lỗi
-    `TranscodeFailed`. Dán lại output.
+    `TranscodeFailed`. Dán lại dòng `failed execution events: …`.
 
     ```sh
     ARN=$(AWS_PROFILE=anhnv-stg aws stepfunctions list-executions --no-cli-pager --region ap-southeast-1 \
       --status-filter FAILED \
-      --state-machine-arn "arn:aws:states:ap-southeast-1:$SVP_AWS_STG_ACCOUNT_ID:stateMachine:svp-lab-sls-transcode" \
+      --state-machine-arn "arn:aws:states:ap-southeast-1:${SVP_AWS_STG_ACCOUNT_ID}:stateMachine:svp-lab-sls-transcode" \
       --max-results 1 --query 'executions[0].executionArn' --output text)
-    AWS_PROFILE=anhnv-stg aws stepfunctions get-execution-history --no-cli-pager --region ap-southeast-1 \
-      --execution-arn "$ARN" \
-      --query 'events[].type' --output text
+    EVENTS=$(AWS_PROFILE=anhnv-stg aws stepfunctions get-execution-history --no-cli-pager --region ap-southeast-1 \
+      --execution-arn "$ARN" --query 'events[].type' --output text) \
+      && printf 'failed execution events: %s at %s\n' "$EVENTS" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        | tee -a "${SVP_LAB_SESSION_DIR:?}/measure.txt"
     ```
+
+13. **DLQ, hết đo.** Ít nhất 15 phút sau bước 7 (sau bước 12 là vừa), đếm message ở DLQ; mốc `measure-end` chỉ ghi khi lệnh đọc
+    exit 0. Mong đợi `dlq messages: 1 at <giờ UTC>` (message của bước 7). Dán lại dòng đó, rồi sang [Dọn dẹp](#dọn-dẹp).
+
+    ```sh
+    DLQ=$(AWS_PROFILE=anhnv-stg aws sqs get-queue-attributes --no-cli-pager --region ap-southeast-1 \
+      --queue-url "$(AWS_PROFILE=anhnv-stg aws sqs get-queue-url --no-cli-pager --region ap-southeast-1 \
+        --queue-name svp-lab-sls-views-dlq --query QueueUrl --output text)" \
+      --attribute-names ApproximateNumberOfMessages --query Attributes.ApproximateNumberOfMessages --output text) \
+      && printf 'dlq messages: %s at %s\n' "$DLQ" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        | tee -a "${SVP_LAB_SESSION_DIR:?}/measure.txt" \
+      && printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" measure-end \
+          >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"
+    ```
+
+### Lỗi apply đã biết
+
+Khuôn chung (apply đỏ giữa chừng, import trên state local) ở [Khi apply lỗi giữa
+chừng](../docs/terraform-commands.md#khi-apply-lỗi-giữa-chừng). Phần đã tạo vẫn tính tiền theo lượng dùng, nên "sang gỡ"
+là [Dọn dẹp](#dọn-dẹp) ngay, không chờ mốc gỡ.
+
+| Lỗi | Nghĩa | Làm gì |
+| --- | --- | --- |
+| Plan: `Archive creation error`, `could not archive missing file: …/build/<tên>/bootstrap` | Chưa build hai hàm (`build/` không commit) | `make lambda-build`, plan lại |
+| Plan: `Invalid value for variable` kèm `account_id must be the 12 digits of an AWS account id.`, hay `AWS account ID not allowed` | `SVP_AWS_STG_ACCOUNT_ID` chưa export (Terraform nhận chuỗi rỗng) hay sai dạng, hay profile đăng nhập account khác | Export đúng biến, chạy lại bước 1, plan lại |
+| `ExpiredToken`, `Error when retrieving token from sso` | Phiên SSO hết hạn | `aws sso login` như [Điều kiện trước](#điều-kiện-trước), chạy lại lệnh vừa đỏ |
+| Apply: `InvalidParameterValueException` nhắc `Runtime` hay `Architectures` ở `aws_lambda_function` | Region không nhận `provided.al2023` arm64; không API chỉ đọc nào kiểm trước được | Sang gỡ, dán lỗi: đổi runtime hay kiến trúc là PR sửa module `function` |
+| Apply: `is not authorized to assume the provided role` ở `aws_sfn_state_machine`, `cannot be assumed by Lambda` ở `aws_lambda_function`, `does not have permissions to call ReceiveMessage` ở `aws_lambda_event_source_mapping` | Role hay policy vừa tạo chưa lan khắp IAM; provider đã thử lại vài phút | Plan lại, apply lại một lần (phần đã tạo nằm trong state); lặp lại thì sang gỡ, dán lỗi |
+| `explicit deny in a service control policy` hay `in a resource control policy`, lúc apply hay lúc đo | Rào của tổ chức chặn một luồng (region, dịch vụ, principal; mục Thiết kế, ý "Qua rào của tổ chức") | Sang gỡ, dán đủ dòng lỗi: sửa ở `svp-infra` hay code của bài, buổi sau |
+| Apply lại: `ResourceAlreadyExistsException` ở `module.<counter\|transcode>.aws_cloudwatch_log_group.this` | Hàm được gọi sau khi log group của nó đã xoá, nên Lambda tự tạo lại `/aws/lambda/svp-lab-sls-<tên>` ngoài state | Import theo khối dưới |
+| `EntityAlreadyExists`, `BucketAlreadyOwnedByYou`, `already exists` ở tài nguyên khác | Tài nguyên sót từ buổi trước, account không sạch | Sang gỡ; sweep của bài liệt kê chỗ sót, xoá rồi mở buổi khác |
+| Bước 5 còn dòng đổi | Lỗi code (thuộc tính AWS lưu theo dạng khác) | Không apply; dán plan, sửa bằng PR sau buổi; đo tiếp |
+| Tới mốc gỡ | Buổi chạm trần giờ | Sang gỡ, số đo dở ghi như vậy |
+
+Import log group của `counter` (của `transcode` thì đổi `counter` thành `transcode` ở cả hai dòng đầu). Lệnh chỉ đọc in
+đúng tên log group; không in gì thì không import, plan lại:
+
+```sh
+addr=module.counter.aws_cloudwatch_log_group.this
+id=/aws/lambda/svp-lab-sls-counter
+AWS_PROFILE=anhnv-stg aws logs describe-log-groups --no-cli-pager --region ap-southeast-1 \
+  --log-group-name-prefix "$id" --query 'logGroups[].logGroupName' --output text
+```
+
+Rồi ghi `import.tf`, plan, apply theo [Import tài nguyên đã có](../docs/terraform-commands.md#import-tài-nguyên-đã-có)
+với root `serverless-variant/terraform`, slug `serverless-variant`.
 
 ## Dọn dẹp
 
-Chạy đủ ba bước trước khi kết thúc buổi, kể cả khi buổi dừng giữa chừng (bước 4 lỗi giữa chừng: mục
-[Khi apply lỗi giữa chừng](../docs/terraform-commands.md#khi-apply-lỗi-giữa-chừng)).
+Chạy đủ bốn bước trước khi kết thúc buổi, kể cả khi buổi dừng giữa chừng (bước 4 lỗi giữa chừng: mục
+[Khi apply lỗi giữa chừng](../docs/terraform-commands.md#khi-apply-lỗi-giữa-chừng)). Bài có một root, nên không có thứ
+tự gỡ giữa các root; khuôn chung ở [Quét sót cuối buổi][sc-sweep].
 
-1. **Plan gỡ**, đọc, rồi apply đúng file đó. Bucket xoá cả object (`force_destroy`), log group xoá theo.
+1. **Plan gỡ**, đọc, rồi apply đúng file đó, giữa hai mốc `destroy-start`, `destroy-end`. Bucket xoá cả object
+   (`force_destroy`), log group xoá theo.
 
    ```sh
+   printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" destroy-start \
+     >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"
    AWS_PROFILE=anhnv-stg \
    TF_VAR_account_id="$SVP_AWS_STG_ACCOUNT_ID" \
      terraform -chdir=serverless-variant/terraform plan -destroy -input=false -out=serverless-variant-destroy.tfplan
@@ -377,39 +511,64 @@ Chạy đủ ba bước trước khi kết thúc buổi, kể cả khi buổi d�
 
    ```sh
    AWS_PROFILE=anhnv-stg terraform -chdir=serverless-variant/terraform apply -input=false serverless-variant-destroy.tfplan \
-     && rm serverless-variant/terraform/serverless-variant-destroy.tfplan
+     && rm serverless-variant/terraform/serverless-variant-destroy.tfplan \
+     && printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" destroy-end \
+         >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"
    ```
 
    - **Mong đợi:** `Plan: 0 to add, 0 to change, N to destroy.`, N bằng số `to add` ở [trang inventory][inv-root]; rồi `Destroy
      complete!`.
    - **Dán lại** dòng `Plan:` và dòng `Destroy complete!`.
 
-2. **Quét sót**, chỉ đọc, profile và region nằm trong script. Mong đợi mọi dòng `none` và `sweep: nothing left`; có dòng `LEFT` thì
-   xoá thứ đó rồi quét lại; dòng `ERROR` thường là phiên SSO hết hạn: đăng nhập lại rồi quét lại. Dán lại toàn bộ output.
+2. **Quét sót của bài**, chỉ đọc, profile và region nằm trong script; script từ chối khi profile đăng nhập account khác
+   `SVP_AWS_STG_ACCOUNT_ID`. Mong đợi mọi dòng `none`, `sweep: nothing left`, exit 0; có dòng `LEFT` thì xoá thứ đó rồi
+   quét lại; dòng `ERROR` thường là phiên SSO hết hạn: đăng nhập lại rồi quét lại. Dán lại toàn bộ output.
 
    ```sh
    serverless-variant/scripts/sweep.sh
    ```
 
-3. **Xoá file của buổi** khi sweep sạch và số đo đã ghi (mục Sau buổi): state local, file plan còn sót, zip của build (chúng giữ
-   account ID, ARN, URL), rồi thư mục buổi.
+3. **Quét sót của đường chính** cho account `svp-stg`: nó đọc mọi tài nguyên tag `Project=svp`, cả của bài. Khối chạy lại sweep
+   của bài rồi sweep của đường chính, và chỉ ghi mốc `sweep-ok` khi cả hai exit 0; một lượt còn liệt kê tài nguyên thì xoá theo
+   lệnh nó in rồi chạy lại khối. Dán lại dòng cuối của mỗi lượt.
+
+   ```sh
+   serverless-variant/scripts/sweep.sh \
+     && (cd ../infra && aws/scripts/sweep.sh stg) \
+     && printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" sweep-ok \
+         >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"
+   ```
+
+4. **Xoá file Terraform của buổi** khi sweep sạch: state local, file plan còn sót, zip của build (chúng giữ account ID, ARN,
+   URL). Thư mục buổi giữ tới bước cuối của [Sau buổi](#sau-buổi).
 
    ```sh
    rm -f serverless-variant/terraform/terraform.tfstate serverless-variant/terraform/terraform.tfstate.backup \
      serverless-variant/terraform/*.tfplan serverless-variant/build/*.zip
-   rm -rf "${SVP_LAB_SESSION_DIR:?}"
    ```
 
 ## Sau buổi
 
 Không viết kết luận vào trang này trước buổi. Sau buổi:
 
-- **Số đo cần ghi**, kèm mốc UTC mà `measure.sh` in: p50, p95, p99 của độ trễ API (bước 8) và đầu-cuối (bước 9); kết quả lượt trùng
-  (bước 10), hai đường transcode (bước 11, 12), message ở DLQ (bước 7); lượng dùng của bước 9 nhân đơn giá ở mục Chi phí thành chi phí
-  mỗi triệu event đo được, so với ước tính ~7,8 USD.
+- **Số đo cần ghi**, kèm mốc UTC của từng dòng `measure.txt`: p50, p95, p99 của độ trễ API (bước 8) và đầu-cuối
+  (bước 9); kết quả lượt trùng (bước 10), hai đường transcode (bước 11, 12), message ở DLQ (bước 13); lượng dùng của bước
+  9 nhân đơn giá ở mục Chi phí thành chi phí mỗi triệu event đo được, so với ước tính ~7,8 USD.
+- **Thời gian của buổi:** dán `timeline.tsv` của thư mục buổi; phút dựng (`apply-start` → `apply-end`), đo, gỡ
+  (`destroy-start` → `destroy-end`) thay số ước tính ở hàng `Thời gian` của bảng tóm tắt và tính lại trần giờ, mốc gỡ.
+- **Phí thật**, 24–48 giờ sau buổi, theo [Đo phí thật][sc-cost] với `SVP_AWS_STG_ACCOUNT_ID` (terminal mới thì export lại
+  `SVP_LAB_SESSION_DIR` đúng thư mục của buổi: ngày của buổi lấy từ tên nó). Cộng các dòng, trừ phí giữ mỗi ngày của `svp-stg`,
+  so với ~0,2 USD mỗi buổi của [Chi phí](#chi-phí); dòng GuardDuty tách riêng (phí ẩn).
 - **Trang so sánh:** thay số ước tính của [`docs/eks-vs-serverless.md`](docs/eks-vs-serverless.md) bằng số đo.
 - **ADR mới ở `svp-backend`** nhận kết luận (giữ đường EKS hay chuyển luồng nào sang serverless, `$context.requestId` hay
-  `$context.extendedRequestId`); README này thêm mục kết luận trỏ tới ADR đó.
+  `$context.extendedRequestId`), với `measure.txt`, `timeline.tsv` và phí thật ở phụ lục số đo; README này thêm mục kết
+  luận trỏ tới ADR đó.
+- **Xoá thư mục buổi**, bước cuối cùng: chỉ khi `measure.txt`, `timeline.tsv` và phí thật đã chép vào phụ lục số đo của ADR
+  (buổi trả tiền không đo lại được).
+
+  ```sh
+  rm -rf "${SVP_LAB_SESSION_DIR:?}"
+  ```
 
 ## Ôn SAP-C03
 
@@ -561,7 +720,8 @@ Chạy từ gốc repo, không chạm AWS:
 make tf-check DIRS=serverless-variant
 make go-test lambda-build DIRS=serverless-variant
 make shellcheck DIRS=serverless-variant
-bash serverless-variant/scripts/measure-test.sh
+make script-test DIRS=serverless-variant
+make aws-cmd-check DIRS=serverless-variant
 make docs-check DOCS='serverless-variant/**/*.md'
 make diagrams-check NAMES=serverless-variant
 make lock DIRS=serverless-variant  # only when the root changes its providers
@@ -580,7 +740,7 @@ make lock DIRS=serverless-variant  # only when the root changes its providers
 - [`docs/inventory.md`](docs/inventory.md): tài nguyên root tạo trên account trống, sinh bằng `make inventory`.
 - `../docs/diagrams/serverless-variant/overview.d2`: sơ đồ của mục Thiết kế, sinh SVG bằng `make diagrams`.
 - `scripts/measure.sh`: `load`, `e2e`, `duplicate`, `transcode` trên máy người học; `scripts/measure-test.sh`.
-- `scripts/sweep.sh`: quét sót, chỉ đọc.
+- `scripts/sweep.sh`: quét sót, chỉ đọc, sau khi kiểm account; `scripts/sweep-test.sh`.
 - Tên và tag mà script tra cứu: tag `Lab = serverless-variant`, tiền tố `svp-lab-sls-`; API `svp-lab-sls-views` stage
   `lab`; hàng đợi `svp-lab-sls-views`, `svp-lab-sls-views-dlq`; bảng `svp-lab-sls-views`; hàm `svp-lab-sls-counter`,
   `svp-lab-sls-transcode`; state machine `svp-lab-sls-transcode`; bus `svp-lab-sls`; log group
@@ -662,6 +822,20 @@ Tài liệu AWS đọc 2026-11-17.
 - [N37] API Gateway, Throttle requests to your HTTP APIs (theo stage, route):
   <https://docs.aws.amazon.com/apigateway/latest/developerguide/http-api-throttling.html>
 
+Tài liệu AWS đọc 2026-12-01:
+
+- [N38] AWS Organizations, Resource control policies (RCP áp cho S3, SQS, KMS, Secrets Manager, STS…):
+  <https://docs.aws.amazon.com/organizations/latest/userguide/orgs_manage_policies_rcps.html>
+- [N39] IAM, AWS global condition context keys, `aws:SourceOrgID` ("included in the request context only when the call
+  to your resource is being made directly by an AWS service principal on behalf of a resource owned by an account which
+  is a member of an organization"):
+  <https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_condition-keys.html>
+- [N40] GuardDuty Lambda Protection ("monitors Lambda network activity logs that gets generated when a Lambda function,
+  associated to your account, gets invoked"; tính theo GB log mạng đã xử lý):
+  <https://docs.aws.amazon.com/guardduty/latest/ug/lambda-protection.html>
+- [N41] AWS Lambda, Understanding Lambda function scaling (quota concurrency của account, mặc định 1.000):
+  <https://docs.aws.amazon.com/lambda/latest/dg/lambda-concurrency.html>
+
 Giá đọc 2026-11-17 (file Price List bulk công khai của `ap-southeast-1`, trang giá):
 
 - [P1] AmazonApiGateway: <https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonApiGateway/current/ap-southeast-1/index.json>
@@ -677,3 +851,16 @@ Giá đọc 2026-11-17 (file Price List bulk công khai của `ap-southeast-1`, 
   <https://aws.amazon.com/eventbridge/pricing/>
 - [P8] AmazonS3: <https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonS3/current/ap-southeast-1/index.json>
 - [P9] AmazonKinesis: <https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonKinesis/current/ap-southeast-1/index.json>
+- [P10] AmazonGuardDuty, đọc 2026-12-01 (usage type `APS1-PaidS3DataEventsAnalyzed`,
+  `APS1-PaidLambdaNetworkLogsAnalyzed-Bytes`, `APS1-PaidEventsAnalyzed`):
+  <https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonGuardDuty/current/ap-southeast-1/index.json>;
+  GuardDuty pricing: <https://aws.amazon.com/guardduty/pricing/>
+
+[sc-state]: ../docs/session-checks.md#trạng-thái-account-trước-buổi
+[sc-types]: ../docs/session-checks.md#kiểm-loại-instance-và-version
+[sc-mark]: ../docs/session-checks.md#mốc-thời-gian-của-buổi
+[sc-cap]: ../docs/session-checks.md#trần-giờ-và-mốc-gỡ
+[sc-sweep]: ../docs/session-checks.md#quét-sót-cuối-buổi
+[sc-cost]: ../docs/session-checks.md#đo-phí-thật
+[sc-hidden]: ../docs/session-checks.md#phí-ẩn-của-nền-tổ-chức
+[infra-events]: https://github.com/anhnvcoder/svp-infra/blob/main/aws/modules/transcode/events.tf

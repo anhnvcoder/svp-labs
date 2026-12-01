@@ -18,3 +18,27 @@ variable "password_version" {
     error_message = "password_version must be a whole number of at least 1."
   }
 }
+
+variable "db_instance_class" {
+  description = "Class of the primary and of its replica; the drill restores, and the failback builds, with the replica's class. Change it only when the API of a Region does not offer db.t4g.micro with the engine version (checked in the README before the session): db.t4g.small."
+  type        = string
+  default     = "db.t4g.micro"
+}
+
+variable "db_engine_major_version" {
+  description = "Major version of PostgreSQL of the primary; the replica follows it. Change it only when the API of a Region does not offer 17 for the class (checked in the README before the session): 16."
+  type        = string
+  default     = "17"
+}
+
+variable "primary_bastion_zone" {
+  description = "Availability zone of the bastion in ap-southeast-1, set only when the first zone by name does not offer t4g.micro (checked in the README before the session); null keeps that first zone."
+  type        = string
+  default     = null
+}
+
+variable "dr_bastion_zone" {
+  description = "Availability zone of the bastion in us-east-1, set only when the first zone by name does not offer t4g.micro (checked in the README before the session); null keeps that first zone."
+  type        = string
+  default     = null
+}

@@ -17,3 +17,14 @@ variable "cidr_block" {
     error_message = "cidr_block must be an IPv4 range of prefix length 20, such as 10.65.0.0/20."
   }
 }
+
+variable "public_zone" {
+  description = "Availability zone of the bastion subnet, set when the first available zone of the Region does not offer the bastion's instance type; null keeps the first one by name, the zone of the first database subnet."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.public_zone == null || can(regex("^[a-z]{2}-[a-z]+-[0-9][a-z]$", var.public_zone))
+    error_message = "public_zone must be the name of an availability zone, such as us-east-1b."
+  }
+}

@@ -239,7 +239,7 @@ session start probe 900 cme 0001
 expect "start returns the command id at once" grep -q "command $cid; read it with kv-session.sh result $cid" "$work/out"
 expect "start does not wait for the command" bash -c '! grep -q get-command-invocation "$1"' _ "$log"
 reset
-session result "$cid"
+expect "result while the command runs fails, so a step chained on it waits" refused result "$cid"
 expect "result while the command runs says so" grep -q "^command $cid still running at " "$work/out"
 session result "$cid"
 expect "result prints the output once it ended" grep -qx 'remote out' "$work/out"

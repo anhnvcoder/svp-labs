@@ -25,10 +25,18 @@ resource "aws_vpc" "this" {
 resource "aws_subnet" "public" {
   vpc_id            = aws_vpc.this.id
   cidr_block        = cidrsubnet(var.cidr_block, 4, 0)
-  availability_zone = local.zones[0]
+  availability_zone = coalesce(var.public_zone, local.zones[0])
 
   tags = {
     Name = "${var.name}-public"
+  }
+
+  # Caught at plan, before anything is billed, rather than by the instance launch half-way through the apply.
+  lifecycle {
+    precondition {
+      condition     = var.public_zone == null || contains(data.aws_availability_zones.this.names, coalesce(var.public_zone, "-"))
+      error_message = "public_zone must be an available zone of the Region: ${join(", ", data.aws_availability_zones.this.names)}."
+    }
   }
 }
 

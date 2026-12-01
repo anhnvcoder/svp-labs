@@ -9,8 +9,9 @@ region. Bảng bốn chiến lược DR ở quy mô svp nằm ở [`docs/dr-stra
 | --- | --- |
 | Dựng | RDS PostgreSQL chính, read replica và backup đã sao ở region kia, CRR media, secret nhiều region, tên `db` failover |
 | Trả lời | Mất `ap-southeast-1`: RTO, RPO của pilot light so với backup và restore; CRR mất bao lâu |
-| Phí | ~0,080 USD mỗi giờ khi đang dựng, ~0,9 USD mỗi buổi 3 giờ ([Chi phí](#chi-phí)) |
-| Thời gian | Ước tính, chưa đo: dựng 30–45 phút, đo ~1,5 giờ, failback tuỳ chọn ~1 giờ, gỡ ~30 phút; một buổi ~3 giờ |
+| Phí | ~0,080 USD mỗi giờ khi đang dựng; ~1,0 USD mỗi buổi 3 giờ, gồm chuyển dữ liệu chéo region và phần GuardDuty ([Chi phí](#chi-phí)) |
+| Thời gian | Ước tính, chưa đo: dựng 30–45 phút, đo ~1,5 giờ, gỡ và quét ~30 phút; failback tuỳ chọn ~1 giờ ([Chạy buổi](#chạy-buổi)) |
+| Trần giờ | 4 giờ 15 phút từ mốc `session-start` (45 + 90 + 30 = 165 phút × 1,5 = 247,5, làm tròn lên 255); **mốc gỡ** 225 phút: tới đó thì sang [Dọn dẹp](#dọn-dẹp) dù phép đo chưa xong; failback chỉ bắt đầu khi chưa qua phút 165 ([Trần giờ và mốc gỡ][sc-cap]) |
 
 ## Câu hỏi
 
@@ -93,14 +94,30 @@ Lý do các lựa chọn:
   sao chép cả delete marker (hai bucket giữ mọi version nên object bị xoá vẫn lấy lại được). RTC tắt: phép đo tự đo thời
   gian CRR bằng cách hỏi bucket đích mỗi giây, nên không cần metric của RTC; RTC cam kết 99,9 % object trong 15 phút
   [N19] và tính thêm $0,015 mỗi GB [P5].
+- **Qua rào của tổ chức.** RCP `data-perimeter` của tổ chức ([`org-policies`][infra-org]) chặn S3, KMS, Secrets Manager,
+  STS của account thành viên khi principal ngoài tổ chức, khi dịch vụ gọi thay một account ngoài tổ chức, hay khi không
+  TLS. CRR qua được: S3 nhận role `svp-lab-dr-media-replication` với tư cách principal dịch vụ, mà `EnforceOrgIdentities`
+  bỏ qua; `EnforceConfusedDeputyProtection` chỉ chặn khi request có `aws:SourceAccount` mà `aws:SourceOrgID` khác tổ
+  chức, và AWS điền `aws:SourceOrgID` cho account thành viên [N33]; rồi S3 đọc nguồn, ghi đích bằng phiên của role đó,
+  một principal trong tổ chức. Bastion đọc secret bằng role của nó qua HTTPS. Replica, backup sao chéo region dùng khoá
+  `aws/rds`, mà RCP không áp lên khoá AWS managed; RDS không thuộc RCP [N32]. Test `crr` ghim trust và ba statement của
+  role, test `bastion` ghim quyền đọc đúng một secret. Rủi ro còn lại chỉ lộ khi chạy: S3 báo `FAILED` cho object
+  probe (bảng [Lỗi apply đã biết](#lỗi-apply-đã-biết)).
+- **Plan lần hai không đổi gì.** Code viết thuộc tính theo dạng AWS lưu: `engine_version = "17"` là tiền tố mà provider
+  so với bản AWS chọn [N34]; policy viết bằng `jsonencode`, provider so theo nghĩa JSON. Drift đã biết: AMI mới của
+  Amazon Linux 2023 ra giữa hai plan làm `aws_instance` của bastion `must be replaced`, vì AMI đọc từ tham số SSM
+  `al2023-ami-kernel-default-arm64` mỗi lần plan. Mọi drift khác là lỗi code (bước 4 của [Chạy buổi](#chạy-buổi)).
 
-Đổi mật khẩu master: tăng `password_version` rồi plan, apply theo bước 3, 4 của [Chạy buổi](#chạy-buổi). Terraform ghi
+Đổi mật khẩu master: tăng `password_version` rồi plan, apply theo bước 2, 3 của [Chạy buổi](#chạy-buổi). Terraform ghi
 giá trị mới vào instance chính và secret (replica của secret tự đồng bộ, read replica theo instance nguồn); `heartbeat.sh`
 đọc secret ở mỗi lần chạy nên lần `drill.sh start` sau dùng giá trị mới, writer đang chạy phải `start` lại.
 
 ## Đo gì
 
-T0 là mốc `drill.sh` in khi bắt đầu mô phỏng mất region. Mỗi số đo: định nghĩa, cách đo, mong đợi.
+T0 là mốc `drill.sh` in khi bắt đầu mô phỏng mất region. Mỗi số đo: định nghĩa, cách đo, mong đợi. Nơi ghi: bước 7–9
+của [Chạy buổi](#chạy-buổi) chép output của `drill.sh` vào `measure.txt` của thư mục buổi (`tee -a`); mỗi dòng số có
+nhãn, đơn vị giây và giờ UTC trên chính dòng đó hay ở dòng `T0` cùng lượt. Giờ của các pha (dựng, đo, gỡ, failback)
+nằm ở `timeline.tsv` ([Mốc thời gian của buổi][sc-mark]). Hai file đó là phụ lục số đo của ADR kết luận.
 
 - **RTO pilot light:** từ T0 tới dòng `side = dr` đầu tiên ghi thành công vào `svp-lab-dr-replica` đã promote, qua CNAME
   `db.svp-lab-dr.internal` với `connect_timeout=2` (độ phân giải của RTO); gồm cả TTL của bản ghi.
@@ -125,10 +142,13 @@ T0 là mốc `drill.sh` in khi bắt đầu mô phỏng mất region. Mỗi số
   công, hỏi mỗi giây.
   - Cách đo: `drill.sh crr 5`.
   - Mong đợi: không RTC thì AWS không cam kết; tham chiếu RTC: 99,9 % trong 15 phút [N19].
+- **Failback (tuỳ chọn):** phút dựng replica chiều ngược và phút promote nó.
+  - Cách đo: mốc `fb-create`, `fb-available`, `fb-promoted` của [Failback](#failback-tuỳ-chọn) trong `timeline.tsv`.
+  - Mong đợi: cùng cỡ với lúc dựng replica ở bước 3 của [Chạy buổi](#chạy-buổi); AWS không công bố số.
 
 Sai số: T0 lấy đồng hồ máy người học, dòng heartbeat lấy đồng hồ của hai bastion, độ phân giải 1 giây; RTO, RPO lệch
-thêm bằng độ lệch giữa các đồng hồ đó. Kiểm độ lệch của máy trước buổi bằng `sntp time.aws.com` (máy chủ NTP công khai
-của Amazon Time Sync [N28]).
+thêm bằng độ lệch giữa các đồng hồ đó. Độ lệch của máy kiểm ở [Điều kiện trước](#điều-kiện-trước) bằng
+`sntp time.aws.com` (máy chủ NTP công khai của Amazon Time Sync [N28]).
 
 ## Tài nguyên
 
@@ -144,9 +164,10 @@ nguyên, kèm sơ đồ.
 ## Chi phí
 
 Đơn giá on-demand, USD, đúng region của tài nguyên, đọc 2026-11-17 từ file Price List bulk công khai (cột URL) và trang
-giá. Free Tier không tính (50 health check đầu cho endpoint AWS miễn phí [P9]; bảng vẫn tính giá). Buổi tính 3 giờ,
-ước tính chưa đo: dựng 30–45 phút (RDS chính rồi replica chéo region, tuần tự), đo ~1,5 giờ (chờ 15 phút sau bước 7 của
-[Chạy buổi](#chạy-buổi), `drill.sh failover` chờ tối đa 1 giờ), gỡ ~30 phút; failback tuỳ chọn thêm ~1 giờ.
+giá; dòng GuardDuty đọc 2026-12-02. Free Tier không tính (50 health check đầu cho endpoint AWS miễn phí [P9]; bảng vẫn
+tính giá). Buổi tính 3 giờ, ước tính chưa đo: dựng 30–45 phút (RDS chính rồi replica chéo region, tuần tự), đo ~1,5 giờ
+(chờ 15 phút sau bước 6 của [Chạy buổi](#chạy-buổi), `drill.sh failover` chờ tối đa 1 giờ), gỡ ~30 phút; failback tuỳ
+chọn thêm ~1 giờ. Buổi kéo tới trần giờ thì phần chạy cả buổi tính theo số giờ thật.
 
 | Tài nguyên | Đơn vị | Đơn giá | URL | Ngày đọc |
 | --- | --- | --- | --- | --- |
@@ -167,6 +188,10 @@ giá. Free Tier không tính (50 health check đầu cho endpoint AWS miễn ph�
 | CloudWatch alarm độ phân giải chuẩn, `us-east-1` | alarm-tháng | 0,10 | [P10] | 2026-11-17 |
 | CloudWatch metric tuỳ chỉnh `FailoverRequested` | metric-tháng | 0,30 | [P10] | 2026-11-17 |
 | CloudWatch API (`PutMetricData`, `GetMetricStatistics`) | 1.000 request | 0,01 | [P10] | 2026-11-17 |
+| GuardDuty RDS Protection, sự kiện đăng nhập, `ap-southeast-1` / `us-east-1` | vCPU-tháng | 1,22 / 1,00 | [P13] | 2026-12-02 |
+| GuardDuty, sự kiện CloudTrail phân tích, `ap-southeast-1` / `us-east-1` | 1 triệu event | 4,60 / 4,00 | [P13] | 2026-12-02 |
+| GuardDuty, VPC Flow Logs và DNS log phân tích (500 GB đầu mỗi tháng), `ap-southeast-1` / `us-east-1` | GB | 1,15 / 1,00 | [P13] | 2026-12-02 |
+| GuardDuty S3 Protection, sự kiện dữ liệu S3 (500 triệu đầu mỗi tháng), `ap-southeast-1` / `us-east-1` | 1 triệu event | 1,16 / 0,80 | [P13] | 2026-12-02 |
 | NAT Gateway, `ap-southeast-1` / `us-east-1` (không dựng, để so) | giờ | 0,059 / 0,045 | [P3], [P11] | 2026-11-17 |
 | Interface endpoint mỗi AZ, `ap-southeast-1` / `us-east-1` (không dựng, để so) | giờ | 0,013 / 0,01 | [P6] | 2026-11-17 |
 
@@ -194,24 +219,145 @@ Mỗi buổi 3 giờ:
 | Health check 3 giờ | 0,50 × 3 / 730 | 0,002 |
 | Hosted zone xoá trong 12 giờ | 0 | 0 |
 | API CloudWatch, PUT S3, backup lưu vài giờ | dưới 1.000 request mỗi loại; dưới 1 GB × 3 giờ | < 0,01 |
-| **Cộng mỗi buổi** | | **~0,9** |
+| GuardDuty | RDS (2 vCPU × 3 giờ × 1,22 cho chính, × 1,00 cho replica; 2 vCPU × 1 giờ cho `pitr` và `fb`) / 730 ≈ 0,024; giả định tới 10.000 sự kiện CloudTrail (apply, gỡ, vòng hỏi của `drill.sh`) × 4,60 / 10⁶ ≈ 0,05; dưới 50 MB DNS log và flow log × 1,15 / GB ≈ 0,06; dưới 1.000 sự kiện S3 | < 0,15 |
+| **Cộng mỗi buổi** | | **~1,0** |
 
 So đường SSM, cộng hai region: hai IPv4 công khai 0,01 USD mỗi giờ; một NAT Gateway mỗi region 0,104; bốn interface
 endpoint mỗi region (một AZ) 0,092. Khoản lớn nhất của buổi là chuyển dữ liệu chéo region và trần của metric, alarm.
 
+Dòng GuardDuty là phí ẩn của nền tổ chức ([Phí ẩn của nền tổ chức][sc-hidden]): GuardDuty bật mọi gói bảo vệ cho account
+thành viên, ở cả hai region. RDS Protection tính theo vCPU của mọi instance RDS for PostgreSQL mà nó theo dõi sự kiện
+đăng nhập [N35], gồm `svp-lab-dr-pitr`, `svp-lab-dr-fb`; S3 Protection tính theo sự kiện dữ liệu của hai bucket; DNS log
+và flow log tăng theo heartbeat, vì mỗi bastion phân giải tên và mở một kết nối mỗi giây. Bastion không tính theo vCPU:
+tổ chức không để GuardDuty tự cài agent Runtime Monitoring lên EC2. Mỗi region có 30 ngày dùng thử từ lần GuardDuty bật
+đầu tiên ở đó [N36]: buổi trong thời gian đó không có dòng này trên Cost Explorer.
+
 ## Điều kiện trước
 
-- [ ] **Account `svp-stg`** có và profile `anhnv-stg` ghi vào nó (runbook
-  [`accounts-setup.md`](https://github.com/anhnvcoder/svp-infra/blob/main/docs/runbooks/accounts-setup.md) của
-  `svp-infra`). Tổ chức chỉ cho account thành viên dùng hai region của bài, `ap-southeast-1` và `us-east-1`.
-- [ ] **Trên máy:** AWS CLI v2, `jq`, Terraform 1.15; `sntp` để kiểm độ lệch đồng hồ (mục [Đo gì](#đo-gì)).
-- [ ] **Repo:** PR của bài đã merge; chạy từ gốc repo `svp-labs`, trên `main`.
-- [ ] **Biến account:** `SVP_AWS_STG_ACCOUNT_ID` (12 số của account `svp-stg`) export trong terminal, không ghi vào file nào.
-- [ ] **Thư mục buổi** đặt ngay đầu buổi, cùng terminal với mọi lệnh sau (lý do:
-  [`docs/terraform-commands.md`](../docs/terraform-commands.md#thư-mục-buổi)):
+Mỗi mục kiểm được trước khi mở buổi; khuôn chung và lý do ở [Kiểm buổi của lab SAP](../docs/session-checks.md). Lệnh
+chỉ đọc; mọi lệnh chạy từ gốc repo `svp-labs`.
+
+- [ ] **Trên máy:** AWS CLI v2, `jq`, Terraform 1.15, `sntp` (có sẵn trên macOS).
+- [ ] **Mã nguồn:** gốc repo `svp-labs` trên `main`, sau khi PR của bài đã merge.
+- [ ] **Profile** `anhnv-stg` (account `svp-stg`) đã ghi như trang
+  [thiết lập account của `svp-infra`](https://github.com/anhnvcoder/svp-infra/blob/main/docs/runbooks/accounts-setup.md); đăng nhập SSO một
+  lần cho mọi profile cùng phiên:
+
+  ```sh
+  AWS_PROFILE=anhnv-sso aws sso login --no-cli-pager --region us-east-1
+  ```
+
+- [ ] **Biến account:** `SVP_AWS_STG_ACCOUNT_ID` (12 số của account `svp-stg`) export trong terminal, không ghi vào file
+  nào. Script của bài (`drill.sh`, `sweep.sh`) đọc nó để kiểm account. Tổ chức chỉ cho account thành viên dùng hai region
+  của bài, `ap-southeast-1` và `us-east-1`.
+- [ ] **Trạng thái account** ([Trạng thái account trước buổi][sc-state]), trước khi tạo thư mục buổi. Không buổi nào
+  khác trong ngày UTC hôm nay, ở repo này và ở bản clone `svp-infra` (ở đây là `../infra`; clone ở chỗ khác thì đổi
+  đường dẫn):
+
+  ```sh
+  find .session -maxdepth 1 -name "*-$(date -u +%Y%m%d)T*"
+  (cd ../infra && find .session -maxdepth 1 -name "$(date -u +%Y%m%d)T*")
+  ```
+
+  - **Mong đợi:** không dòng nào (hay `No such file or directory`). Có dòng: account đã có buổi hôm nay, dời buổi sang
+    ngày UTC khác (Cost Explorer không tách được phí của hai buổi).
+
+  Account `svp-stg` sạch ở cả hai region: sweep của đường chính, với biến account đã export theo
+  [Mở terminal](https://github.com/anhnvcoder/svp-infra/blob/main/docs/runbooks/session-stg.md#mở-terminal), rồi sweep
+  của bài. Sweep của đường chính đọc trọn region nhà `ap-southeast-1`, còn ở `us-east-1` chỉ đọc vài loại (IAM,
+  alarm, log group, khoá KMS, chứng chỉ ACM); RDS, VPC, EC2, secret, zone private và health check ở `us-east-1` chỉ
+  sweep của bài đọc.
+
+  ```sh
+  (cd ../infra && aws/scripts/sweep.sh stg)
+  SVP_AWS_STG_ACCOUNT_ID=$SVP_AWS_STG_ACCOUNT_ID multi-region-dr/scripts/sweep.sh
+  ```
+
+  - **Mong đợi:** cả hai exit 0; dòng `kept` của lượt đầu là phần đường chính giữ giữa các buổi; lượt sau in
+    `sweep: nothing left`. Còn tài nguyên khác: không mở buổi, dọn trước theo lệnh sweep in ra.
+  - **Dán lại** dòng cuối của mỗi lượt.
+
+- [ ] **Quota.** Bài tạo một VPC và chạy một bastion `t4g.micro` (2 vCPU) ở mỗi region. Lệnh đọc, cho mỗi region, quota
+  `VPCs per Region` (mặc định 5 [N37]) cùng số VPC đang có, rồi quota vCPU
+  `Running On-Demand Standard (A, C, D, H, I, M, R, T, Z) instances` mà `t4g` thuộc về (mặc định 5 [N38]). Khuôn tìm
+  mã quota theo tên rồi đọc mức đang áp, như [Trạng thái account trước buổi][sc-state]. Instance RDS (bài dùng tới hai
+  mỗi region), health check, zone private: bài dùng vài đơn vị, xa mức mặc định.
+
+  ```sh
+  for r in ap-southeast-1 us-east-1; do
+    for q in 'vpc|VPCs per Region' 'ec2|Running On-Demand Standard (A, C, D, H, I, M, R, T, Z) instances'; do
+      code=$(AWS_PROFILE=anhnv-stg aws --no-cli-pager service-quotas list-aws-default-service-quotas --region "$r" \
+        --service-code "${q%%|*}" --query "Quotas[?QuotaName=='${q#*|}'].QuotaCode | [0]" --output text)
+      AWS_PROFILE=anhnv-stg aws --no-cli-pager service-quotas get-service-quota --region "$r" \
+        --service-code "${q%%|*}" --quota-code "$code" --query 'Quota.[QuotaName,Value]' --output text
+    done
+    AWS_PROFILE=anhnv-stg aws --no-cli-pager ec2 describe-vpcs --region "$r" --query 'length(Vpcs)' --output text
+  done
+  ```
+
+  - **Mong đợi:** mỗi region ba dòng: `VPCs per Region` với một số, quota vCPU với số ít nhất 2 (account sạch không còn
+    instance chạy), rồi số VPC đang có, nhỏ hơn quota VPC ít nhất 1. `NoSuchResourceException`: account chưa có mức áp
+    riêng, đọc mức mặc định bằng `get-aws-default-service-quota` thay `get-service-quota`.
+  - **Thiếu:** xin thêm ở console Service Quotas, chờ `APPROVED` rồi mới mở buổi.
+  - **Dán lại** output.
+
+- [ ] **Loại instance và version** ([Kiểm loại instance và version][sc-types]), ở cả hai region. Module `network` đặt
+  subnet của bastion ở AZ đầu tiên (theo tên) mà account thấy, hai subnet database ở hai AZ đầu; RDS chọn một trong hai
+  AZ đó cho instance chính, replica, bản restore và bản failback, cùng một class. Mỗi vòng in hai AZ đầu, các AZ có
+  `t4g.micro`, rồi các version 17 của RDS for PostgreSQL `db.t4g.micro` gp3 kèm AZ của chúng.
+
+  ```sh
+  for r in ap-southeast-1 us-east-1; do
+    AWS_PROFILE=anhnv-stg aws --no-cli-pager ec2 describe-availability-zones --region "$r" \
+      --filters Name=state,Values=available Name=zone-type,Values=availability-zone \
+      --query 'sort(AvailabilityZones[].ZoneName)[0:2]' --output text
+    AWS_PROFILE=anhnv-stg aws --no-cli-pager ec2 describe-instance-type-offerings --region "$r" \
+      --location-type availability-zone --filters Name=instance-type,Values=t4g.micro \
+      --query 'sort(InstanceTypeOfferings[].Location)' --output text
+    AWS_PROFILE=anhnv-stg aws --no-cli-pager rds describe-orderable-db-instance-options --region "$r" \
+      --engine postgres --db-instance-class db.t4g.micro \
+      --query "OrderableDBInstanceOptions[?starts_with(EngineVersion, '17.') && StorageType=='gp3'].[EngineVersion,join(',', AvailabilityZones[].Name)]" \
+      --output text
+  done
+  ```
+
+  - **Mong đợi:** mỗi region, dòng đầu là hai AZ (ví dụ `us-east-1a us-east-1b`); dòng sau có AZ đầu trong hai AZ đó;
+    lệnh RDS có ít nhất một dòng `17.x` kèm một trong hai AZ đó.
+  - **Thiếu:** ghi giá trị thay thế vào `multi-region-dr/terraform/dr.auto.tfvars` (tạo file nếu chưa có; git bỏ qua
+    `*.auto.tfvars`; mẫu `dr.auto.tfvars.example`), mỗi biến một dòng, rồi chạy lại vòng với giá trị đó. AZ đầu thiếu
+    `t4g.micro`: `primary_bastion_zone` hay `dr_bastion_zone` bằng một AZ mà dòng thứ hai in, ví dụ
+    `dr_bastion_zone = "us-east-1b"` (plan từ chối AZ không có trong region). Thiếu `db.t4g.micro` với 17:
+    `db_instance_class = "db.t4g.small"`; thiếu version 17 ở mọi class: `db_engine_major_version = "16"`. Giá trị
+    phải có ở cả hai region, vì replica cùng class và cùng version với instance chính. Class đổi thì phí mỗi giờ đổi
+    theo trang giá ở [Chi phí](#chi-phí).
+  - **Dán lại** output.
+
+- [ ] **Plugin Session Manager:** không cần. `drill.sh` và failback điều khiển bastion bằng Run Command
+  (`ssm send-command`), không lệnh nào của trang này mở `ssm start-session` ([Plugin Session Manager][sc-plugin]).
+- [ ] **Đồng hồ của máy** lệch dưới 1 giây (sai số của RTO, RPO ở [Đo gì](#đo-gì)):
+
+  ```sh
+  sntp time.aws.com
+  ```
+
+  - **Mong đợi:** số đầu của dòng output (độ lệch, giây) nằm giữa `-1` và `+1`. Lệch hơn: bật đồng bộ giờ tự động của
+    macOS (System Settings, General, Date & Time) rồi đo lại.
+
+- [ ] **Thư mục buổi** ([`terraform-commands.md`](../docs/terraform-commands.md#thư-mục-buổi)), cùng terminal với mọi
+  lệnh sau:
 
   ```sh
   export SVP_LAB_SESSION_DIR="$PWD/.session/multi-region-dr-$(date -u +%Y%m%dT%H%M%SZ)" && mkdir -p "$SVP_LAB_SESSION_DIR"
+  ```
+
+- [ ] **Kiểm account** trước lệnh ghi đầu tiên; mốc `session-start` của [Mốc thời gian của buổi][sc-mark] chỉ ghi khi
+  lệnh đọc account exit 0. Dán lại output của lệnh đầu; nó phải bằng `$SVP_AWS_STG_ACCOUNT_ID`, khác thì dừng: profile
+  đăng nhập account khác.
+
+  ```sh
+  AWS_PROFILE=anhnv-stg aws sts get-caller-identity --no-cli-pager --query Account --output text --region ap-southeast-1 \
+    && printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" session-start \
+      >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"
   ```
 
 - [ ] **Lab chạy trước:** không cần; bài không đọc tài nguyên của lab khác.
@@ -219,19 +365,14 @@ endpoint mỗi region (một AZ) 0,092. Khoản lớn nhất của buổi là ch
 ## Chạy buổi
 
 Mọi lệnh `terraform` theo khuôn của [`docs/terraform-commands.md`](../docs/terraform-commands.md) (lý do từng phần ở đó).
-Buổi chạy trong account `svp-stg` bằng profile `anhnv-stg`.
+Buổi chạy trong account `svp-stg` bằng profile `anhnv-stg`. Lệnh `terraform` đọc thêm `dr.auto.tfvars` khi file có.
 
-1. **Kiểm account** trước lệnh ghi đầu tiên.
+Mốc của buổi ghi vào `timeline.tsv` của thư mục buổi ([Mốc thời gian của buổi][sc-mark]). Giữa các bước, xem đã qua bao
+nhiêu phút từ `session-start` bằng lệnh của [Trần giờ và mốc gỡ][sc-cap]: tới **mốc gỡ** 225 phút thì sang
+[Dọn dẹp](#dọn-dẹp) dù phép đo chưa xong, ghi số đo dở như vậy. Lệnh nào đỏ: tra [Lỗi apply đã biết](#lỗi-apply-đã-biết)
+trước khi chạy lại.
 
-   ```sh
-   AWS_PROFILE=anhnv-stg aws sts get-caller-identity --no-cli-pager --query Account --output text \
-     --region ap-southeast-1
-   ```
-
-   - Mong đợi, dán lại: 12 số bằng `$SVP_AWS_STG_ACCOUNT_ID`.
-   - Bẫy: số khác thì dừng; profile đang trỏ account khác.
-
-2. **Init.** Root không có backend: state là file local, `init` chỉ tải provider theo lock file đã commit.
+1. **Init.** Root không có backend: state là file local, `init` chỉ tải provider theo lock file đã commit.
 
    ```sh
    AWS_PROFILE=anhnv-stg terraform -chdir=multi-region-dr/terraform init -input=false
@@ -239,7 +380,7 @@ Buổi chạy trong account `svp-stg` bằng profile `anhnv-stg`.
 
    - Mong đợi: `Terraform has been successfully initialized!`.
 
-3. **Plan** ra file, bản văn bản vào thư mục buổi, rồi đọc.
+2. **Plan** ra file, bản văn bản vào thư mục buổi, rồi đọc.
 
    ```sh
    AWS_PROFILE=anhnv-stg \
@@ -251,23 +392,28 @@ Buổi chạy trong account `svp-stg` bằng profile `anhnv-stg`.
    ```
 
    - Mong đợi, dán lại: dòng `Plan:` bằng dòng `Plan:` của root ở [trang inventory][inv-root]; mọi dòng `will be created`.
-   - Bẫy: `No value for required variable` là thiếu `TF_VAR_account_id` (biến account chưa export). Có `destroyed` hay
+   - Bẫy: `Invalid value for variable` kèm `account_id must be the 12 digits of an AWS account id.` là
+     `SVP_AWS_STG_ACCOUNT_ID` chưa export trong terminal (Terraform nhận chuỗi rỗng) hay sai dạng. Có `destroyed` hay
      `must be replaced`, hay số khác mong đợi: không apply, dán các dòng đó
      ([Đọc plan](../docs/terraform-commands.md#đọc-plan)).
 
-4. **Apply** đúng file plan đã đọc. Replica chéo region dựng sau instance chính, nên đây là bước lâu nhất của buổi.
+3. **Apply** đúng file plan đã đọc, giữa hai mốc `apply-start`, `apply-end`. Replica chéo region dựng sau instance
+   chính, nên đây là bước lâu nhất của buổi; module cho replica tới 90 phút để sẵn sàng.
 
    ```sh
+   printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" apply-start \
+     >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"
    AWS_PROFILE=anhnv-stg terraform -chdir=multi-region-dr/terraform apply -input=false multi-region-dr.tfplan \
-     && rm multi-region-dr/terraform/multi-region-dr.tfplan
+     && rm multi-region-dr/terraform/multi-region-dr.tfplan \
+     && printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" apply-end \
+         >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"
    ```
 
    - Mong đợi, dán lại: `Apply complete!` cùng output `replicated_backups_arn` (phải là ARN
      `arn:aws:rds:us-east-1:...:auto-backup:...`).
-   - Bẫy: lỗi giữa chừng thì đọc lỗi, đừng apply lại ngay
-     ([Khi apply lỗi giữa chừng](../docs/terraform-commands.md#khi-apply-lỗi-giữa-chừng)).
+   - Bẫy: lỗi giữa chừng thì đọc lỗi, đừng apply lại ngay: [Lỗi apply đã biết](#lỗi-apply-đã-biết).
 
-5. **Plan lại**, không `-out`: code và account phải khớp.
+4. **Plan lại**, không `-out`: code và account phải khớp.
 
    ```sh
    AWS_PROFILE=anhnv-stg \
@@ -276,9 +422,11 @@ Buổi chạy trong account `svp-stg` bằng profile `anhnv-stg`.
    ```
 
    - Mong đợi: `No changes. Your infrastructure matches the configuration.`
-   - Bẫy: còn dòng đổi là lỗi code: dán plan, không apply.
+   - Bẫy: chỉ `module.<x>_bastion.aws_instance.this` `must be replaced` vì `ami`: AMI mới ra giữa hai plan (ý "Plan lần
+     hai không đổi gì" ở [Thiết kế](#thiết-kế)); không apply, đi tiếp. Mọi dòng đổi khác là lỗi code: dán plan, không
+     apply, đo tiếp.
 
-6. **Chờ SSM agent** của hai bastion.
+5. **Chờ SSM agent** của hai bastion.
 
    ```sh
    AWS_PROFILE=anhnv-stg aws ssm describe-instance-information --no-cli-pager --region ap-southeast-1 --output text \
@@ -290,50 +438,56 @@ Buổi chạy trong account `svp-stg` bằng profile `anhnv-stg`.
    - Mong đợi: mỗi lệnh in một dòng `<instance id> Online`.
    - Bẫy: in rỗng thì agent chưa đăng ký (user data còn cài gói); chờ vài phút rồi chạy lại.
 
-7. **Tạo bảng `heartbeat` và chạy hai writer.**
+6. **Tạo bảng `heartbeat` và chạy hai writer.**
 
    ```sh
    SVP_AWS_STG_ACCOUNT_ID=$SVP_AWS_STG_ACCOUNT_ID multi-region-dr/scripts/drill.sh start
    ```
 
    - Mong đợi, dán lại: `table heartbeat ready`, hai dòng `writer ... started`.
-   - Bẫy: chờ ít nhất 15 phút trước bước 10: backup đã sao cần có log chứa các dòng heartbeat (log lên S3 mỗi năm phút
+   - Bẫy: chờ ít nhất 15 phút trước bước 9: backup đã sao cần có log chứa các dòng heartbeat (log lên S3 mỗi năm phút
      [N9]).
 
-8. **Đọc `ReplicaLag`** 15 phút gần nhất.
+7. **Đọc `ReplicaLag`** 15 phút gần nhất, vào `measure.txt`.
 
    ```sh
-   multi-region-dr/scripts/drill.sh lag
+   multi-region-dr/scripts/drill.sh lag 2>&1 | tee -a "${SVP_LAB_SESSION_DIR:?}/measure.txt"
    ```
 
    - Mong đợi, dán lại: dòng `ReplicaLag of svp-lab-dr-replica ...`.
 
-9. **Đo thời gian CRR** với năm object 1 MiB.
+8. **Đo thời gian CRR** với năm object 1 MiB, mỗi object chờ tới 15 phút (mức cam kết của RTC), vào `measure.txt`.
 
    ```sh
-   SVP_AWS_STG_ACCOUNT_ID=$SVP_AWS_STG_ACCOUNT_ID multi-region-dr/scripts/drill.sh crr 5
+   SVP_DR_LIMIT=900 SVP_AWS_STG_ACCOUNT_ID=$SVP_AWS_STG_ACCOUNT_ID multi-region-dr/scripts/drill.sh crr 5 \
+     2>&1 | tee -a "${SVP_LAB_SESSION_DIR:?}/measure.txt"
    ```
 
    - Mong đợi, dán lại: năm dòng `CRR ...: <n> s`.
+   - Bẫy: `CRR: <key> not in ... after 900 s`: [Lỗi apply đã biết](#lỗi-apply-đã-biết).
 
-10. **Mô phỏng mất region và đo cả hai đường.** Lệnh chạy tới khi `svp-lab-dr-pitr` có dòng `side = dr` (tới một giờ).
+9. **Mô phỏng mất region và đo cả hai đường.** Lệnh chạy tới khi `svp-lab-dr-pitr` có dòng `side = dr` (tới một giờ);
+   output vừa hiện vừa chép vào `measure.txt`, và mốc `measure-end` chỉ ghi khi lệnh exit 0.
 
-    ```sh
-    SVP_AWS_STG_ACCOUNT_ID=$SVP_AWS_STG_ACCOUNT_ID multi-region-dr/scripts/drill.sh failover
-    ```
+   ```sh
+   SVP_AWS_STG_ACCOUNT_ID=$SVP_AWS_STG_ACCOUNT_ID multi-region-dr/scripts/drill.sh failover \
+     > >(tee -a "${SVP_LAB_SESSION_DIR:?}/measure.txt") 2>&1 \
+     && printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" measure-end \
+         >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"
+   ```
 
-    - Mong đợi, dán lại toàn bộ output; tìm các dòng `T0`, `ReplicaLag over the 5 min before T0`, `RTO pilot-light`,
-      `RPO pilot-light`, `RTO backup-restore`, `RPO backup-restore`.
-    - Bẫy: mã thoát 1 kèm `RPO ...: unknown` nghĩa là database khôi phục không có dòng `side = primary` nào (thường do
-      bước 7 chạy chưa đủ lâu trước bước này).
-    - Bẫy: lệnh tra backup đã sao trước T0; thiếu backup hay backup chưa có thời điểm khôi phục thì lệnh dừng trước dòng
-      `T0`, chưa đổi gì: chờ rồi chạy lại.
-    - Bẫy: lệnh dừng lỗi sau dòng `primary cut off` thì database chính vẫn bị chặn và chạy lại báo `already cut off?`.
-      Chưa có dòng `pilot light: svp-lab-dr-replica promoting`: mở lại bằng bước 1 của
-      [failback](#failback-tuỳ-chọn), chạy `drill.sh cleanup` (xoá `svp-lab-dr-pitr` nếu đã tạo, dừng writer), rồi chạy
-      lại từ bước 7. Đã có dòng đó: promote là một chiều, đi tiếp failback hay dọn dẹp.
+   - Mong đợi, dán lại toàn bộ output; tìm các dòng `T0`, `ReplicaLag over the 5 min before T0`, `RTO pilot-light`,
+     `RPO pilot-light`, `RTO backup-restore`, `RPO backup-restore`.
+   - Bẫy: mã thoát 1 kèm `RPO ...: unknown` nghĩa là database khôi phục không có dòng `side = primary` nào (thường do
+     bước 6 chạy chưa đủ lâu trước bước này).
+   - Bẫy: lệnh tra replica và backup đã sao trước T0; thiếu replica, thiếu backup hay backup chưa có thời điểm khôi phục
+     thì lệnh dừng trước dòng `T0`, chưa đổi gì: chờ rồi chạy lại.
+   - Bẫy: lệnh dừng lỗi sau dòng `primary cut off` thì database chính vẫn bị chặn và chạy lại báo `already cut off?`.
+     Chưa có dòng `pilot light: svp-lab-dr-replica promoting`: mở lại bằng bước 1 của
+     [failback](#failback-tuỳ-chọn), chạy `drill.sh cleanup` (xoá `svp-lab-dr-pitr` nếu đã tạo, dừng writer), rồi chạy
+     lại từ bước 6. Đã có dòng đó: promote là một chiều, đi tiếp failback hay dọn dẹp.
 
-Bước 10 theo thời gian:
+Bước 9 theo thời gian:
 
 ```mermaid
 sequenceDiagram
@@ -364,6 +518,9 @@ sequenceDiagram
 
 Khoảng một giờ: dựng replica chiều ngược `svp-lab-dr-fb` ở `ap-southeast-1` từ `svp-lab-dr-replica` đã promote, promote
 nó rồi đưa DNS về. Bản ghi SECONDARY lúc này trỏ `svp-lab-dr-pitr`; failback chỉ đổi bản ghi PRIMARY và công tắc.
+Failback không tính vào thời gian ước của trần giờ, nên chỉ bắt đầu khi lệnh của [Trần giờ và mốc gỡ][sc-cap] in không
+quá 165 phút từ `session-start` (mốc gỡ 225 trừ một giờ); quá thì sang [Dọn dẹp](#dọn-dẹp). Tới mốc gỡ giữa chừng thì
+dừng failback và sang dọn dẹp: `drill.sh cleanup` xoá cả `svp-lab-dr-fb`.
 
 1. **Mở lại đường bastion chính** tới security group của database chính (bản failback dùng chung group này).
 
@@ -379,33 +536,38 @@ nó rồi đưa DNS về. Bản ghi SECONDARY lúc này trỏ `svp-lab-dr-pitr`;
 
    - Mong đợi, dán lại: `"Return": true`.
 
-2. **Tạo replica chiều ngược** với khoá `aws/rds` của `ap-southeast-1` (instance nguồn đã có backup từ lúc promote).
+2. **Tạo replica chiều ngược** với khoá `aws/rds` của `ap-southeast-1` (instance nguồn đã có backup từ lúc promote) và
+   class của `svp-lab-dr-replica`; mốc `fb-create` ghi khi lệnh tạo exit 0.
 
    ```sh
    SRC=$(AWS_PROFILE=anhnv-stg aws rds describe-db-instances --no-cli-pager --region us-east-1 \
      --db-instance-identifier svp-lab-dr-replica --query 'DBInstances[0].DBInstanceArn' --output text)
+   CLASS=$(AWS_PROFILE=anhnv-stg aws rds describe-db-instances --no-cli-pager --region us-east-1 \
+     --db-instance-identifier svp-lab-dr-replica --query 'DBInstances[0].DBInstanceClass' --output text)
    KEY=$(AWS_PROFILE=anhnv-stg aws kms describe-key --no-cli-pager --region ap-southeast-1 --key-id alias/aws/rds \
      --query KeyMetadata.Arn --output text)
-   date -u
    AWS_PROFILE=anhnv-stg aws rds create-db-instance-read-replica --no-cli-pager --region ap-southeast-1 \
      --source-region us-east-1 \
      --db-instance-identifier svp-lab-dr-fb --source-db-instance-identifier "$SRC" --kms-key-id "$KEY" \
-     --db-instance-class db.t4g.micro --db-subnet-group-name svp-lab-dr-primary --vpc-security-group-ids "$SG" \
+     --db-instance-class "$CLASS" --db-subnet-group-name svp-lab-dr-primary --vpc-security-group-ids "$SG" \
      --no-publicly-accessible --tags Key=Project,Value=svp Key=Lab,Value=multi-region-dr \
-     --query 'DBInstance.DBInstanceStatus' --output text
+     --query 'DBInstance.DBInstanceStatus' --output text \
+     && printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" fb-create \
+       >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"
    ```
 
-   - Mong đợi, dán lại: giờ bắt đầu (`date -u`) và `DBInstanceStatus` `creating`.
+   - Mong đợi, dán lại: `DBInstanceStatus` `creating`.
 
-3. **Chờ replica sẵn sàng**, ghi giờ xong (thời gian dựng replica ngược).
+3. **Chờ replica sẵn sàng**; mốc `fb-available` cho thời gian dựng replica ngược.
 
    ```sh
    AWS_PROFILE=anhnv-stg aws rds wait db-instance-available --no-cli-pager --region ap-southeast-1 \
-     --db-instance-identifier svp-lab-dr-fb
-   date -u
+     --db-instance-identifier svp-lab-dr-fb \
+     && printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" fb-available \
+       >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"
    ```
 
-   - Mong đợi, dán lại: hai dòng `date -u` của bước 2 và bước này.
+   - Mong đợi: lệnh thoát 0. `Waiter DBInstanceAvailable failed: Max attempts exceeded` là quá 30 phút: chạy lại lệnh.
 
 4. **Dừng ghi ở phía DR** (cửa sổ cắt của failback).
 
@@ -433,11 +595,12 @@ nó rồi đưa DNS về. Bản ghi SECONDARY lúc này trỏ `svp-lab-dr-pitr`;
      --db-instance-identifier svp-lab-dr-fb \
      --backup-retention-period 1 --query 'DBInstance.DBInstanceStatus' --output text
    AWS_PROFILE=anhnv-stg aws rds wait db-instance-available --no-cli-pager --region ap-southeast-1 \
-     --db-instance-identifier svp-lab-dr-fb
-   date -u
+     --db-instance-identifier svp-lab-dr-fb \
+     && printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" fb-promoted \
+       >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"
    ```
 
-   - Mong đợi, dán lại: output của `get-metric-statistics` (toàn 0) và `date -u` cuối.
+   - Mong đợi, dán lại: output của `get-metric-statistics` (toàn 0) và `DBInstanceStatus` của lệnh promote.
    - Bẫy: `date -v-5M` là cú pháp `date` của macOS (5 phút trước).
 
 6. **Trỏ bản ghi PRIMARY sang `svp-lab-dr-fb`** rồi đóng công tắc.
@@ -460,7 +623,7 @@ nó rồi đưa DNS về. Bản ghi SECONDARY lúc này trỏ `svp-lab-dr-pitr`;
 
    - Mong đợi, dán lại: `Status` của thay đổi (`PENDING` rồi `INSYNC`).
 
-7. **Kiểm** writer chính (chạy từ bước 7 của buổi) ghi lại được vào `svp-lab-dr-fb`, và dữ liệu ghi ở phía DR đã về.
+7. **Kiểm** writer chính (chạy từ bước 6 của buổi) ghi lại được vào `svp-lab-dr-fb`, và dữ liệu ghi ở phía DR đã về.
 
    ```sh
    PRIMARY_BASTION=$(AWS_PROFILE=anhnv-stg aws ec2 describe-instances --no-cli-pager --region ap-southeast-1 \
@@ -498,23 +661,70 @@ sequenceDiagram
     L->>BP: heartbeat.sh report svp-lab-dr-fb
 ```
 
+### Lỗi apply đã biết
+
+Khuôn chung (apply đỏ giữa chừng, import trên state local) ở [Khi apply lỗi giữa
+chừng](../docs/terraform-commands.md#khi-apply-lỗi-giữa-chừng). Phần đã tạo vẫn tính tiền theo giờ ở cả hai region, nên
+"sang gỡ" là [Dọn dẹp](#dọn-dẹp) ngay, không chờ mốc gỡ.
+
+| Lỗi | Nghĩa | Làm gì |
+| --- | --- | --- |
+| Plan: `Invalid value for variable` kèm `account_id must be the 12 digits of an AWS account id.`, hay `AWS account ID not allowed` | `SVP_AWS_STG_ACCOUNT_ID` chưa export (Terraform nhận chuỗi rỗng) hay sai dạng, hay profile đăng nhập account khác | Export đúng biến, kiểm account như [Điều kiện trước](#điều-kiện-trước), plan lại |
+| `ExpiredToken`, `Error when retrieving token from sso` | Phiên SSO hết hạn | `aws sso login` như [Điều kiện trước](#điều-kiện-trước), chạy lại lệnh vừa đỏ |
+| Plan: `Resource precondition failed` kèm `public_zone must be an available zone of the Region` | `primary_bastion_zone` hay `dr_bastion_zone` ghi AZ không có ở region đó | Sửa dòng đó trong `dr.auto.tfvars` theo output kiểm loại instance, plan lại |
+| Apply: `Unsupported` kèm `t4g.micro` `is not supported in your requested Availability Zone` ở `module.primary_bastion` hay `module.dr_bastion` | AZ đầu của region thiếu `t4g.micro` (lệnh kiểm loại instance chưa chạy, hay API đổi) | Ghi `primary_bastion_zone` hay `dr_bastion_zone` như [Điều kiện trước](#điều-kiện-trước), plan lại: `aws_subnet.public` của region đó `must be replaced` (đổi AZ) là đúng, apply |
+| Apply: `RDS does not support creating a DB instance with the following combination` ở `module.primary_db` | Region không nhận class hay version của bài | Ghi `db_instance_class` hay `db_engine_major_version` như [Điều kiện trước](#điều-kiện-trước), plan lại, apply |
+| Cùng lỗi ở `module.dr_db`, khi instance chính đã dựng | `us-east-1` không nhận class hay version mà `ap-southeast-1` nhận | Class: ghi `db_instance_class`, plan lại (instance chính `will be updated in-place`), apply. Version: instance chính không hạ major được, sang gỡ |
+| Apply: `timeout while waiting for state to become 'available'` ở `module.dr_db.aws_db_instance.this`, sau 90 phút | Replica chưa sẵn sàng; Terraform đánh dấu nó tainted, plan sau sẽ thay nó | Còn trước mốc gỡ: chờ bằng `AWS_PROFILE=anhnv-stg aws rds wait db-instance-available --no-cli-pager --region us-east-1 --db-instance-identifier svp-lab-dr-replica`, rồi `terraform -chdir=multi-region-dr/terraform untaint module.dr_db.aws_db_instance.this`, plan lại (không còn `must be replaced`), apply phần còn lại. Quá mốc gỡ: sang gỡ |
+| `explicit deny in a service control policy` hay `in a resource control policy`, lúc apply hay lúc đo | Rào của tổ chức chặn một luồng (region, dịch vụ, principal; ý "Qua rào của tổ chức" ở [Thiết kế](#thiết-kế)) | Sang gỡ, dán đủ dòng lỗi: sửa ở `svp-infra` hay code của bài, buổi sau |
+| `already exists`: `DBInstanceAlreadyExists`, `EntityAlreadyExists`, `BucketAlreadyOwnedByYou`, `ResourceExistsException` ở tài nguyên `svp-lab-dr*` | Lượt apply đỏ trước của chính buổi đã tạo nó mà state chưa ghi; hay sót từ buổi trước | Cùng buổi: import theo [Import tài nguyên đã có](../docs/terraform-commands.md#import-tài-nguyên-đã-có). Từ buổi trước: sang gỡ; sweep của bài liệt kê chỗ sót |
+| Bước 4: dòng đổi khác `ami` của bastion | Lỗi code: thuộc tính AWS lưu theo dạng khác code viết | Không apply; dán plan, sửa bằng PR sau buổi; đo tiếp |
+| Bước 5: vẫn rỗng sau 10 phút | Bastion không ra được Internet (route, IPv4 công khai) hay role thiếu `AmazonSSMManagedInstanceCore` | Dán output; sang gỡ |
+| Bước 6: `'... heartbeat.sh setup' on i-... ended Failed`, stderr `cannot read secret` hay `no CNAME` | Secret replica hay zone private chưa sẵn ở region đó | Chờ 5 phút rồi chạy lại bước 6; đỏ lần nữa thì dán stderr, sang gỡ |
+| Bước 8: `CRR: <key> not in ... after 900 s` | S3 chưa sao object: rule, quyền của role hay rào của tổ chức | Đọc `AWS_PROFILE=anhnv-stg aws s3api head-object --no-cli-pager --region ap-southeast-1 --bucket "svp-lab-dr-media-${SVP_AWS_STG_ACCOUNT_ID}-ap-southeast-1" --key <key> --query ReplicationStatus --output text`; `FAILED`: dán, sửa bằng PR sau buổi, đi tiếp bước 9 (nó không cần CRR); `PENDING`: chạy lại bước 8 một lần |
+| Bước 9: các bẫy của bước đó | Xem bước 9 | Theo bẫy; quá mốc gỡ thì ghi số đo dở và sang gỡ |
+| Dọn dẹp bước 2: `DependencyViolation` ở security group `svp-lab-dr-*-db`, hay `InvalidDBSubnetGroupStateFault` | `svp-lab-dr-pitr` hay `svp-lab-dr-fb` còn dùng subnet group, security group của root | Chạy bước 1 của [Dọn dẹp](#dọn-dẹp), rồi plan gỡ lại |
+| Tới mốc gỡ | Buổi chạm trần giờ | Sang gỡ, số đo dở ghi như vậy |
+
+Import instance chính khi dòng `already exists` là `DBInstanceAlreadyExists` (id là `identifier` của instance). Lệnh chỉ đọc in
+đúng id; không in gì thì không import, plan lại:
+
+```sh
+addr=module.primary_db.aws_db_instance.this
+id=svp-lab-dr-primary
+AWS_PROFILE=anhnv-stg aws rds describe-db-instances --no-cli-pager --region ap-southeast-1 \
+  --db-instance-identifier "$id" --query 'DBInstances[].DBInstanceIdentifier' --output text
+```
+
+Loại khác thì đổi `addr` và `id` theo id import của tài liệu provider: `aws_s3_bucket` (`BucketAlreadyOwnedByYou`) là tên bucket,
+`aws_iam_role` (`EntityAlreadyExists`) là tên role, `aws_secretsmanager_secret` (`ResourceExistsException`) là ARN của secret
+(`aws secretsmanager describe-secret`).
+
+Rồi ghi `import.tf`, plan, apply theo [Import tài nguyên đã có](../docs/terraform-commands.md#import-tài-nguyên-đã-có)
+với root `multi-region-dr/terraform`, slug `multi-region-dr`.
+
 ## Dọn dẹp
 
-Chạy đủ năm bước trước khi kết thúc buổi, kể cả khi buổi dừng giữa chừng.
+Chạy đủ sáu bước trước khi kết thúc buổi, kể cả khi buổi dừng giữa chừng (apply lỗi giữa chừng: mục
+[Khi apply lỗi giữa chừng](../docs/terraform-commands.md#khi-apply-lỗi-giữa-chừng)). Bài có một root, nên không có thứ
+tự gỡ giữa các root; khuôn chung ở [Quét sót cuối buổi][sc-sweep].
 
-1. **Dừng writer, xoá instance mà drill và failback tạo ngoài Terraform** (`svp-lab-dr-pitr`, `svp-lab-dr-fb`).
+1. **Dừng writer, xoá instance mà drill và failback tạo ngoài Terraform** (`svp-lab-dr-pitr`, `svp-lab-dr-fb`): chúng
+   dùng subnet group, security group của root, nên phải đi trước lượt gỡ.
 
    ```sh
    SVP_AWS_STG_ACCOUNT_ID=$SVP_AWS_STG_ACCOUNT_ID multi-region-dr/scripts/drill.sh cleanup
    ```
 
-   - Mong đợi, dán lại: các dòng `deleted`.
+   - Mong đợi, dán lại: các dòng `deleted` (không dòng nào khi drill chưa tạo instance).
 
-2. **Gỡ root** bằng plan `-destroy`, đọc rồi apply đúng file đó. Instance chính, replica (đã promote hay chưa) xoá không
-   snapshot cuối, kèm automated backup; bucket xoá cả version; secret xoá ngay, replica trước; zone xoá cả bản ghi drill
-   đã đổi.
+2. **Gỡ root** bằng plan `-destroy`, đọc rồi apply đúng file đó, giữa hai mốc `destroy-start`, `destroy-end`, cùng biến
+   như lúc dựng. Instance chính, replica (đã promote hay chưa) xoá không snapshot cuối, kèm automated backup; bucket xoá cả
+   version; secret xoá ngay, replica trước; zone xoá cả bản ghi drill đã đổi.
 
    ```sh
+   printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" destroy-start \
+     >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"
    AWS_PROFILE=anhnv-stg \
    TF_VAR_account_id="$SVP_AWS_STG_ACCOUNT_ID" \
      terraform -chdir=multi-region-dr/terraform plan -destroy -input=false -out=multi-region-dr-destroy.tfplan
@@ -527,12 +737,16 @@ Chạy đủ năm bước trước khi kết thúc buổi, kể cả khi buổi 
 
    ```sh
    AWS_PROFILE=anhnv-stg terraform -chdir=multi-region-dr/terraform apply -input=false multi-region-dr-destroy.tfplan \
-     && rm multi-region-dr/terraform/multi-region-dr-destroy.tfplan
+     && rm multi-region-dr/terraform/multi-region-dr-destroy.tfplan \
+     && printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" destroy-end \
+         >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"
    ```
 
-   - Mong đợi, dán lại: `Plan: 0 to add, 0 to change, N to destroy.` với N bằng số `to add` của bước 3 của
-     [Chạy buổi](#chạy-buổi), rồi `Destroy complete!`.
-   - Bẫy: N nhỏ hơn thì một phần chưa từng tạo (apply lỗi giữa chừng) hay đã bị xoá tay; đọc danh sách trước khi apply.
+   - Mong đợi, dán lại: `Plan: 0 to add, 0 to change, N to destroy.` với N bằng số `to add` của bước 2 của
+     [Chạy buổi](#chạy-buổi), rồi `Destroy complete!`. Plan có thể báo `Objects have changed outside of Terraform` (drill
+     đã promote replica, thu hồi luật vào 5432, đổi bản ghi): đúng như mong đợi.
+   - Bẫy: N nhỏ hơn thì một phần chưa từng tạo (apply lỗi giữa chừng) hay đã bị xoá tay (luật vào 5432 mà drill thu hồi);
+     đọc danh sách trước khi apply.
 
 3. **Xoá backup đã sao còn giữ ở `us-east-1`:** gỡ root dừng sao chép nhưng RDS giữ backup đã sao tới hết retention [N7].
 
@@ -542,7 +756,8 @@ Chạy đủ năm bước trước khi kết thúc buổi, kể cả khi buổi 
 
    - Mong đợi, dán lại: các dòng `deleted automated backup` (có thể không có dòng nào).
 
-4. **Quét sót** ở cả hai region và dịch vụ toàn cầu, chỉ đọc.
+4. **Quét sót của bài** ở cả hai region và dịch vụ toàn cầu (bucket, zone private, health check, IAM), chỉ đọc; script
+   từ chối khi profile đăng nhập account khác `SVP_AWS_STG_ACCOUNT_ID`.
 
    ```sh
    SVP_AWS_STG_ACCOUNT_ID=$SVP_AWS_STG_ACCOUNT_ID multi-region-dr/scripts/sweep.sh
@@ -552,8 +767,23 @@ Chạy đủ năm bước trước khi kết thúc buổi, kể cả khi buổi 
    - Bẫy: có dòng `LEFT` thì xoá thứ đó rồi quét lại; chưa sang bước 5. Dòng `ERROR` là danh sách không đọc được (thường do
      phiên đăng nhập của profile hết hạn): chưa biết sạch hay không, đăng nhập lại rồi quét lại.
 
-5. **Xoá state local và file plan còn sót**, chỉ khi bước 4 in `sweep: nothing left`: mất state khi còn tài nguyên thì Terraform
-   không còn biết chúng, chỉ còn cách xoá tay. State không giữ mật khẩu (write-only) nhưng giữ account ID, ARN, endpoint.
+5. **Quét sót của đường chính** cho account `svp-stg`: nó đọc mọi tài nguyên tag `Project=svp` ở `ap-southeast-1` và
+   các loại toàn cầu ở `us-east-1`, cả của bài. Khối chạy lại sweep của bài rồi sweep của đường chính, và chỉ ghi mốc
+   `sweep-ok` khi cả hai exit 0; một lượt còn liệt kê tài nguyên thì xoá theo lệnh nó in rồi chạy lại khối.
+
+   ```sh
+   SVP_AWS_STG_ACCOUNT_ID=$SVP_AWS_STG_ACCOUNT_ID multi-region-dr/scripts/sweep.sh \
+     && (cd ../infra && aws/scripts/sweep.sh stg) \
+     && printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" sweep-ok \
+         >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"
+   ```
+
+   - Mong đợi, dán lại: dòng cuối của mỗi lượt, `sweep: nothing left` rồi dòng `ok` của đường chính.
+
+6. **Xoá file Terraform của buổi** khi bước 5 ghi được `sweep-ok`: state local và file plan còn sót. Mất state khi còn
+   tài nguyên thì Terraform không còn biết chúng, chỉ còn cách xoá tay. State không giữ mật khẩu (write-only) nhưng giữ
+   account ID, ARN, endpoint. Thư mục buổi giữ tới bước cuối của [Sau buổi](#sau-buổi); `dr.auto.tfvars` không giữ bí
+   mật: để lại.
 
    ```sh
    rm -f multi-region-dr/terraform/terraform.tfstate multi-region-dr/terraform/terraform.tfstate.backup \
@@ -562,22 +792,31 @@ Chạy đủ năm bước trước khi kết thúc buổi, kể cả khi buổi 
 
 ## Sau buổi
 
-Ghi lại, từ output đã dán:
+Không viết kết luận vào trang này trước buổi. Sau buổi:
 
-- RTO, RPO của hai đường và `ReplicaLag` 5 phút trước T0 (bước 10 của [Chạy buổi](#chạy-buổi)); `ReplicaLag` 15 phút
-  (bước 8); năm thời gian CRR (bước 9).
-- Thời gian thật của `apply` (bước 4), của dựng và promote replica ngược nếu chạy [failback](#failback-tuỳ-chọn), của gỡ.
-- Phí thật của buổi trên Cost Explorer khi số đã cập nhật, so với mục [Chi phí](#chi-phí).
+- **Số đo cần ghi**, từ `measure.txt` của thư mục buổi, kèm giờ UTC mà script in: RTO, RPO của hai đường và
+  `ReplicaLag` 5 phút trước T0 (bước 9 của [Chạy buổi](#chạy-buổi)); `ReplicaLag` 15 phút (bước 7); năm thời gian CRR
+  (bước 8).
+- **Thời gian của buổi:** dán `timeline.tsv` của thư mục buổi; phút dựng (`apply-start` → `apply-end`), đo (`apply-end`
+  → `measure-end`), gỡ (`destroy-start` → `destroy-end`) thay số ước tính ở hàng `Thời gian` của bảng tóm tắt và tính lại
+  trần giờ, mốc gỡ; phút dựng và promote replica ngược (`fb-create` → `fb-available` → `fb-promoted`) nếu chạy
+  [failback](#failback-tuỳ-chọn).
+- **Phí thật**, 24–48 giờ sau buổi, theo [Đo phí thật][sc-cost] với `SVP_AWS_STG_ACCOUNT_ID` (terminal mới thì export lại
+  `SVP_LAB_SESSION_DIR` đúng thư mục của buổi: ngày của buổi lấy từ tên nó). Lệnh lọc theo account, không theo region,
+  nên tổng gồm cả `ap-southeast-1`, `us-east-1`, Route 53 và phí chuyển dữ liệu chéo region. Cộng các dòng, trừ phí giữ
+  mỗi ngày của `svp-stg`, so với ~1,0 USD mỗi buổi của [Chi phí](#chi-phí); dòng GuardDuty tách riêng (phí ẩn).
+- **Trang so sánh:** thêm số đo vào dòng pilot light, backup và restore của
+  [`docs/dr-strategies.md`](docs/dr-strategies.md) khi số đổi cách chọn ở đó.
+- **ADR mới ở `svp-backend`** nhận kết luận, đầu vào để quyết lại
+  [ADR-0067](https://github.com/anhnvcoder/svp-backend/blob/main/docs/adr/0067-backup-dr.md) §12 (mất region ngoài phạm
+  vi hay pilot light), với `measure.txt`, `timeline.tsv` và phí thật ở phụ lục số đo; README này thêm mục kết luận trỏ
+  tới ADR đó.
+- **Xoá thư mục buổi**, bước cuối cùng: chỉ khi `measure.txt`, `timeline.tsv` và phí thật đã chép vào phụ lục số đo của
+  ADR (buổi trả tiền không đo lại được).
 
-Kết luận vào ADR mới của `svp-backend`, đầu vào để quyết lại
-[ADR-0067](https://github.com/anhnvcoder/svp-backend/blob/main/docs/adr/0067-backup-dr.md) §12 (mất region ngoài phạm vi
-hay pilot light). README này không viết kết luận trước buổi.
-
-Xoá thư mục buổi chỉ sau khi đã chép số đo ở trên: nó giữ bản văn bản của mọi plan.
-
-```sh
-rm -rf "${SVP_LAB_SESSION_DIR:?}"
-```
+  ```sh
+  rm -rf "${SVP_LAB_SESSION_DIR:?}"
+  ```
 
 ## Ôn SAP-C03
 
@@ -618,7 +857,7 @@ RTO hàng chục phút [N23], và đây là mức rẻ nhất đạt cả hai y�
 - C: warm standby đạt yêu cầu nhưng chạy compute thường ngày, đắt hơn pilot light ([`docs/dr-strategies.md`](docs/dr-strategies.md)).
 - D: standby của Multi-AZ ở AZ khác trong cùng region [N30], mất region là mất cả hai.
 
-**Trong lab:** bước 10 của [Chạy buổi](#chạy-buổi) đo RTO, RPO của cả A và B trên cùng sự cố ([Đo gì](#đo-gì)).
+**Trong lab:** bước 9 của [Chạy buổi](#chạy-buổi) đo RTO, RPO của cả A và B trên cùng sự cố ([Đo gì](#đo-gì)).
 
 ### 2. Failover DNS cho database chỉ có IP private (task 4.2)
 
@@ -659,7 +898,7 @@ rồi health check theo luồng dữ liệu của alarm [N13].
 - C: failover tự kích hoạt mà whitepaper dè dặt [N22], và DNS vẫn trỏ replica chưa promote.
 - D: dựng instance mới làm RTO dài hơn và mất phần dữ liệu sau snapshot.
 
-**Trong lab:** sơ đồ tuần tự của bước 10 ([Chạy buổi](#chạy-buổi)): `drill.sh` promote rồi mới ghi `FailoverRequested`.
+**Trong lab:** sơ đồ tuần tự của bước 9 ([Chạy buổi](#chạy-buổi)): `drill.sh` promote rồi mới ghi `FailoverRequested`.
 
 ### 4. Sao media chéo region đúng chi phí (task 3.2)
 
@@ -679,7 +918,7 @@ phí và công vận hành thấp nhất. Chọn gì?
 - C: tự viết, tự vận hành phần chép, thử lại và theo dõi lỗi, trong khi S3 có sẵn tính năng.
 - D: CRR không sao object có trước rule [N18].
 
-**Trong lab:** bước 9 của [Chạy buổi](#chạy-buổi) đo thời gian CRR không RTC; dòng RTC ở [Chi phí](#chi-phí).
+**Trong lab:** bước 8 của [Chạy buổi](#chạy-buổi) đo thời gian CRR không RTC; dòng RTC ở [Chi phí](#chi-phí).
 
 ### 5. Replica mã hoá chéo region (task 2.2)
 
@@ -710,6 +949,7 @@ make tf-check DIRS=multi-region-dr
 make shellcheck DIRS=multi-region-dr
 make script-test DIRS=multi-region-dr
 make docs-check DOCS='multi-region-dr/**/*.md'
+make aws-cmd-check DIRS=multi-region-dr
 make diagrams-check NAMES=multi-region-dr
 make inventory-check
 make lock DIRS=multi-region-dr  # only when a root changes its providers
@@ -718,8 +958,10 @@ make lock DIRS=multi-region-dr  # only when a root changes its providers
 ## Tham chiếu
 
 - `terraform/`: root, provider `aws.primary` (`ap-southeast-1`) và `aws.dr` (`us-east-1`), `allowed_account_ids`, tag
-  mặc định, user data của bastion (`user-data.sh.tftpl`).
-- `modules/network/`: VPC, subnet public của bastion, hai subnet database không route ra ngoài.
+  mặc định, user data của bastion (`user-data.sh.tftpl`); `dr.auto.tfvars.example`: mẫu dòng giá trị thay thế khi API
+  của một region từ chối class, version hay AZ mặc định.
+- `modules/network/`: VPC, subnet public của bastion (AZ đầu, hay `public_zone`), hai subnet database không route ra
+  ngoài.
 - `modules/bastion/`: EC2 SSM, IMDSv2, role đọc đúng secret của region nó.
 - `modules/postgres/`: instance chính hay replica chéo region, sao chép automated backup vào region của nó.
 - `modules/db-secret/`: secret nhiều region của mật khẩu master, ghi write-only.
@@ -739,7 +981,7 @@ make lock DIRS=multi-region-dr  # only when a root changes its providers
 
 ## Nguồn
 
-Tài liệu AWS đọc 2026-11-17; [N25], [N30], [N31] đọc 2026-11-22.
+Tài liệu AWS đọc 2026-11-17; [N25], [N30], [N31] đọc 2026-11-22; [N32]–[N39] đọc 2026-12-02.
 
 - [N1] Amazon RDS, Creating a read replica in a different AWS Region:
   <https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_ReadRepl.XRgn.html>
@@ -816,6 +1058,24 @@ Tài liệu AWS đọc 2026-11-17; [N25], [N30], [N31] đọc 2026-11-22.
   <https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.MultiAZSingleStandby.html>
 - [N31] Amazon RDS, Encrypting Amazon RDS resources, mục Limitations (replica mã hoá, khoá KMS theo region):
   <https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Overview.Encryption.html>
+- [N32] AWS Organizations, Resource control policies ("RCPs do not apply to AWS managed keys for AWS Key Management
+  Service"; dịch vụ RCP áp lên):
+  <https://docs.aws.amazon.com/organizations/latest/userguide/orgs_manage_policies_rcps.html>
+- [N33] IAM, AWS global condition context keys, `aws:SourceOrgID` (có trong request khi service principal gọi thay một
+  account thành viên của tổ chức):
+  <https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_condition-keys.html>
+- [N34] Provider `hashicorp/aws`, `aws_db_instance`, `engine_version` (tiền tố version khi bật tự nâng minor,
+  `engine_version_actual`): <https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/db_instance>
+- [N35] GuardDuty RDS Protection (sự kiện đăng nhập của RDS for PostgreSQL):
+  <https://docs.aws.amazon.com/guardduty/latest/ug/rds-protection.html>
+- [N36] GuardDuty, Pricing in GuardDuty ("each account gets its own 30-day free trial", theo region):
+  <https://docs.aws.amazon.com/guardduty/latest/ug/guardduty-pricing.html>
+- [N37] Amazon VPC quotas (`VPCs per Region`, mặc định 5):
+  <https://docs.aws.amazon.com/vpc/latest/userguide/amazon-vpc-limits.html>
+- [N38] Amazon EC2 instance type quotas (`Running On-Demand Standard (A, C, D, H, I, M, R, T, Z) instances`, mặc định 5
+  vCPU): <https://docs.aws.amazon.com/ec2/latest/instancetypes/ec2-instance-quotas.html>
+- [N39] Provider `hashicorp/aws`, `aws_db_instance`, mục Timeouts (`create` mặc định 40 phút):
+  <https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/db_instance#timeouts>
 
 Giá đọc 2026-11-17 (file Price List bulk công khai, trang giá):
 
@@ -844,3 +1104,18 @@ Giá đọc 2026-11-17 (file Price List bulk công khai, trang giá):
   <https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonEC2/current/us-east-1/index.csv>
 - [P12] Amazon Application Recovery Controller pricing:
   <https://aws.amazon.com/application-recovery-controller/pricing/>
+- [P13] AmazonGuardDuty `ap-southeast-1`, `us-east-1`, đọc 2026-12-02 (usage type `<APS1|USE1>-PaidRDSvCPUMonitored`,
+  `-PaidEventsAnalyzed`, `-PaidEventsAnalyzed-Bytes`, `-PaidS3DataEventsAnalyzed`):
+  <https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonGuardDuty/current/ap-southeast-1/index.json>,
+  <https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonGuardDuty/current/us-east-1/index.json>; GuardDuty
+  pricing: <https://aws.amazon.com/guardduty/pricing/>
+
+[sc-state]: ../docs/session-checks.md#trạng-thái-account-trước-buổi
+[sc-types]: ../docs/session-checks.md#kiểm-loại-instance-và-version
+[sc-plugin]: ../docs/session-checks.md#plugin-session-manager
+[sc-mark]: ../docs/session-checks.md#mốc-thời-gian-của-buổi
+[sc-cap]: ../docs/session-checks.md#trần-giờ-và-mốc-gỡ
+[sc-sweep]: ../docs/session-checks.md#quét-sót-cuối-buổi
+[sc-cost]: ../docs/session-checks.md#đo-phí-thật
+[sc-hidden]: ../docs/session-checks.md#phí-ẩn-của-nền-tổ-chức
+[infra-org]: https://github.com/anhnvcoder/svp-infra/blob/main/aws/modules/org-policies/main.tf

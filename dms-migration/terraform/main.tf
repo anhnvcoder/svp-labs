@@ -60,6 +60,7 @@ module "source_db" {
   name                    = "${local.lab}-source"
   vpc_id                  = module.onprem_network.vpc_id
   subnet_id               = module.onprem_network.subnet_ids[0]
+  instance_type           = var.source_instance_type
   dms_cidrs               = module.aws_network.subnet_cidrs
   target_cidr             = module.aws_network.vpc_cidr
   password_parameter_name = local.parameter
@@ -96,6 +97,7 @@ module "target_db" {
   vpc_id                = module.aws_network.vpc_id
   subnet_ids            = module.aws_network.subnet_ids
   availability_zone     = module.aws_network.availability_zone
+  instance_class        = var.target_instance_class
   dms_security_group_id = module.dms.security_group_id
   client_cidrs          = module.onprem_network.subnet_cidrs
   db_name               = local.db_name
@@ -122,6 +124,8 @@ module "dms" {
   vpc_id            = module.aws_network.vpc_id
   subnet_ids        = module.aws_network.subnet_ids
   availability_zone = module.aws_network.availability_zone
+  instance_class    = var.dms_instance_class
+  engine_version    = var.dms_engine_version
   source_cidrs      = module.onprem_network.subnet_cidrs
   target_cidr       = module.aws_network.vpc_cidr
   create_vpc_role   = var.create_dms_vpc_role

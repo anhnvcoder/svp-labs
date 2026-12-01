@@ -10,8 +10,9 @@ Direct Connect và Cloud WAN chỉ so trên giấy ở [`docs/direct-connect-clo
 | --- | --- |
 | Dựng | Root `account` một lần; mỗi buổi `core` (Transit Gateway, bốn VPC, NAT, DNS) rồi `hybrid` (VPN, Resolver, PrivateLink) |
 | Trả lời | prd tách non-prd thật không; NAT, DNS dùng chung thế nào; on-prem và PrivateLink tới được env nào |
-| Phí | [~$1,12 mỗi giờ lõi, ~$1,80 cả hybrid; buổi 3 giờ ~$3,97 lõi, ~$6,2 cả hybrid](#chi-phí); account để không ~$2,2 mỗi tháng |
-| Thời gian | Ước tính, chưa đo: dựng ~30 phút, đo ~2 giờ, gỡ ~30 phút; một buổi ~3 giờ ([cách tính](#chi-phí)) |
+| Phí | [~$1,12 mỗi giờ lõi, ~$1,80 cả hybrid; buổi 3 giờ ~$4,1 lõi, ~$6,4 cả hybrid, gồm phần GuardDuty](#chi-phí); account để không ~$2,2 mỗi tháng |
+| Thời gian | Ước tính, chưa đo: dựng ~30 phút, đo ~2 giờ, gỡ và quét ~30 phút ([cách tính](#chi-phí)); tạo account `svp-network` một lần, trước ngày buổi ([Điều kiện trước](#điều-kiện-trước)) |
+| Trần giờ | 4 giờ 30 phút từ mốc `session-start` (30 + 120 + 30 = 180 phút × 1,5 = 270, đã là bội của 15); **mốc gỡ** 240 phút: tới đó thì sang [Dọn dẹp](#dọn-dẹp) dù phép đo chưa xong; bước 9 tuỳ chọn chỉ bắt đầu khi chưa qua phút 225 ([Trần giờ và mốc gỡ][sc-cap]) |
 
 ## Câu hỏi
 
@@ -89,7 +90,7 @@ Hai công tắc cấp org, bật đầu buổi, tắt cuối buổi:
   `depends_on` tới nó: apply bật trước khi share, destroy gỡ share trước khi tắt. Subnet chỉ chia sẻ được cho account
   trong cùng org [N4].
 - **Trusted access của Reachability Analyzer** (`reachabilityanalyzer.networkinsights.amazonaws.com`): bật bằng lệnh của
-  bước 2 ở mục Chạy buổi, tạo service-linked role ở các account thành viên; người ở management chạy được phân tích với
+  bước 1 ở mục Chạy buổi, tạo service-linked role ở các account thành viên; người ở management chạy được phân tích với
   nguồn, đích ở mọi account của org, tài nguyên account khác ghi bằng ARN [N5].
 
 Khi hai công tắc bật, plan của [`aws/org`](https://github.com/anhnvcoder/svp-infra/tree/main/aws/org) đòi gỡ
@@ -193,6 +194,15 @@ minh có đường), ra HTTPS mọi nơi và mọi thứ trong `10.64.0.0/16`. S
   `paid-features` không biết account này nên không tắt được các dịch vụ đó cho nó.
 - [`aws/baseline`](https://github.com/anhnvcoder/svp-infra/tree/main/aws/baseline) không dựng baseline cho account này
   (Config recorder, mã hoá EBS mặc định): instance của bài tự mã hoá ổ gốc.
+- [`aws/org`](https://github.com/anhnvcoder/svp-infra/tree/main/aws/org) không biết account này: alternate contact `SECURITY`
+  chỉ đặt cho các account liệt kê trong `contacts.tf`, nên AWS gửi thư về bảo mật của `svp-network` tới email root ở
+  `account.auto.tfvars`; Identity Center không gán permission set nào cho nó, nên người học vào bằng
+  `OrganizationAccountAccessRole` (profile `anhnv-network` ở [Điều kiện trước](#điều-kiện-trước)). Root access tập trung
+  (`root-access.tf`) bật cho cả tổ chức, nên account tạo qua Organizations không có mật khẩu root; việc chỉ root làm được chạy
+  từ management qua `sts:AssumeRoot` [N47].
+- Tài nguyên của bài trong `svp-stg`, `svp-prd` theo luật của account đó: OU `Prod` chặn Spot (instance của bài là
+  on-demand); backup policy `backup-prd`, `backup-stg` chỉ chọn tài nguyên tag `Backup`, bài không đặt tag đó; tag policy ép giá
+  trị `Project`, `ManagedBy` mà `default_tags` của bài đặt đúng (`svp`, `terraform`).
 - Plan kế tiếp của [`aws/security`](https://github.com/anhnvcoder/svp-infra/tree/main/aws/security) thêm
   `aws_inspector2_member_association.members["<id svp-network>"]` và đổi `account_ids` của
   `aws_inspector2_enabler.members`, vì danh sách thành viên Inspector là mọi account `ACTIVE` của org.
@@ -281,13 +291,13 @@ sequenceDiagram
   giữ trong một secret Secrets Manager của account [N29]; Terraform, state và user data chỉ có ARN (`preshared_key_arn`).
   Role của router chỉ có `secretsmanager:GetSecretValue` trên đúng secret đó; script khởi động đọc khoá, ghi
   `/etc/ipsec.d/svp-lab-net.secrets` (quyền 600). Tài liệu AWS không tả cấu trúc giá trị của secret: script lấy chuỗi
-  nằm dưới địa chỉ ngoài hay số thứ tự của tunnel, khác thì dừng và chỉ in tên các khoá JSON (bước 8 của mục Chạy buổi).
+  nằm dưới địa chỉ ngoài hay số thứ tự của tunnel, khác thì dừng và chỉ in tên các khoá JSON (bước 6 của mục Chạy buổi).
 - **Security group của router** chỉ nhận UDP 500 và 4500 từ đúng hai địa chỉ tunnel, cùng mọi thứ từ dải `192.168.0.0/20`
   của site. Router nằm sau NAT 1:1 của EIP nên IPsec đi trong UDP 4500 (NAT traversal), không cần luật ESP [N28].
   Không cổng 22, không gì khác từ Internet.
 - **Giới hạn của mô phỏng:** một router là một điểm hỏng; không BGP nên không tự chuyển tunnel; không kẹp MSS (truyền
   TCP lớn qua tunnel có thể kẹt, bài chỉ dùng ping, DNS và `curl` nhỏ); cấu hình VTI, route chỉ chạy một lần lúc khởi
-  động, khởi động lại router thì mất (thay instance theo bẫy của bước 8, `-replace=module.site.aws_instance.router`).
+  động, khởi động lại router thì mất (thay instance theo bẫy của bước 6, `-replace=module.site.aws_instance.router`).
 
 #### DNS hai chiều
 
@@ -333,10 +343,13 @@ sequenceDiagram
 
 ## Đo gì
 
-Mỗi số đo: định nghĩa, cách đo (bước của mục [Chạy buổi](#chạy-buổi)), kết quả mong đợi.
+Mỗi số đo: định nghĩa, cách đo (bước của mục [Chạy buổi](#chạy-buổi)), kết quả mong đợi. Nơi ghi, trong thư mục buổi: dòng
+của `reachability.sh` và trạng thái tunnel vào `measure.txt` (`tee -a`, mỗi dòng có giờ UTC và tên đường); mỗi phiên SSM nguyên văn
+vào `ssm-<máy>.log` (lệnh `script`, phiên mở bằng `date -u`); mốc giờ của từng pha vào `timeline.tsv`; phí thật theo mục
+[Sau buổi](#sau-buổi). Các file đó và phí thật vào phụ lục số đo của ADR kết luận.
 
 - **Cách ly env.** Có đường TCP 80 giữa prd và non-prd không. Đo: `reachability.sh` với `stg-to-prd`, `prd-to-stg`,
-  `prd-to-shared` (bước 4); ping và `curl` trong phiên SSM (bước 5). Mong đợi: `found=unreachable` kèm mã giải thích
+  `prd-to-shared` (bước 3); ping và `curl` trong phiên SSM (bước 4). Mong đợi: `found=unreachable` kèm mã giải thích
   (khác `-`); ping mất 100%; `curl` hết giờ.
 - **Egress tập trung.** Spoke ra được Internet qua NAT dùng chung không. Đo: `reachability.sh` với `stg-to-internet`,
   `prd-to-internet` (đích là Internet gateway); `curl https://checkip.amazonaws.com` từ probe-stg, probe-shared,
@@ -347,35 +360,35 @@ Mỗi số đo: định nghĩa, cách đo (bước của mục [Chạy buổi](#
 - **DNS chéo account.** Tên của hai zone phân giải ở VPC nào. Đo: `getent hosts` trong phiên SSM của probe-stg,
   probe-prd. Mong đợi: stg phân giải cả hai zone; prd phân giải `net.svp.example`, không ra địa chỉ nào cho
   `nonprd.svp.example`.
-- **Chi phí mỗi giờ.** USD theo account và usage type của ngày buổi. Đo: Cost Explorer ngày sau buổi (bước 6). Mong đợi:
-  gần bảng của mục [Chi phí](#chi-phí).
+- **Chi phí mỗi giờ.** USD theo account và usage type của ngày buổi. Đo: Cost Explorer 24–48 giờ sau buổi (mục
+  [Sau buổi](#sau-buổi)). Mong đợi: gần bảng của mục [Chi phí](#chi-phí).
 
 Reachability Analyzer chỉ nhận TCP hay UDP [N18], nên mọi đường dùng TCP (80 giữa instance, 443 tới Internet gateway và
 ở `prd-to-site` của phần hybrid).
 Mỗi lần chạy script tạo một path và một phân tích ở management, in một dòng (mốc UTC, kết quả mong đợi, kết quả thật,
 `verdict=PASS|FAIL`, số giây, mã giải thích), xoá cả hai khi thoát, và trả mã 1 khi kết quả khác mong đợi.
 
-Phần hybrid (bước 7 tới 12 của mục [Chạy buổi](#chạy-buổi)):
+Phần hybrid (bước 5 tới 9 của mục [Chạy buổi](#chạy-buổi)):
 
 - **Tunnel UP.** Trạng thái hai tunnel phía AWS và phía router. Đo: `describe-vpn-connections` đọc `VgwTelemetry` (bước
-  8); `ipsec trafficstatus` trên router. Mong đợi: hai tunnel `UP`, router có SA cho `tunnel1` và `tunnel2`.
+  6); `ipsec trafficstatus` trên router. Mong đợi: hai tunnel `UP`, router có SA cho `tunnel1` và `tunnel2`.
 - **Gói tin hai chiều qua VPN.** host on-prem với probe-stg. Đo: ping và `curl` từ host tới probe-stg, rồi từ probe-stg
-  tới host (bước 9). Mong đợi: ping mất 0% cả hai chiều; `curl` báo `Connection refused` cả hai chiều (gói tới nơi,
+  tới host (bước 7). Mong đợi: ping mất 0% cả hai chiều; `curl` báo `Connection refused` cả hai chiều (gói tới nơi,
   không gì nghe cổng 80).
 - **prd không thấy on-prem.** Đường từ probe-prd tới host dừng ở transit gateway. Đo: `reachability.sh prd-to-site`
-  trên TCP 443 (bước 10): security group của probe-prd chỉ cho ra ngoài dải lab cổng 443, nên phân tích qua được nó và
+  trên TCP 443 (bước 8): security group của probe-prd chỉ cho ra ngoài dải lab cổng 443, nên phân tích qua được nó và
   đi tới transit gateway; ping hay cổng 80 chết ngay ở security group, không đo được route. Mong đợi:
   `found=unreachable` kèm mã giải thích (khác `-`), khớp route blackhole `192.168.0.0/20` của `svp-lab-net-rt-prd`.
 - **Phân giải hai chiều.** Đo: trên host `dig @192.168.0.10 shared-probe.net.svp.example +short`; trên probe-stg,
-  probe-prd `getent hosts router.onprem.svp.example` (bước 9). Mong đợi: host nhận địa chỉ của probe-shared; probe-stg và
+  probe-prd `getent hosts router.onprem.svp.example` (bước 7). Mong đợi: host nhận địa chỉ của probe-shared; probe-stg và
   probe-prd nhận `192.168.0.10` (rule đi theo Profile tới cả prd, mục DNS hai chiều).
 - **PrivateLink.** stg gọi được dịch vụ của prd qua endpoint, còn đường IP giữa hai env vẫn chặn. Đo: `curl` tới
-  `service_dns_name` từ probe-stg; `reachability.sh prd-to-stg` (bước 10); ping probe-prd từ probe-stg (bước 5).
+  `service_dns_name` từ probe-stg; `reachability.sh prd-to-stg-hybrid` (bước 8); ping probe-prd từ probe-stg (bước 4).
   Mong đợi: `curl` in `svp-lab-net-svc`; `found=unreachable` kèm mã giải thích; ping mất 100%.
-- **Chuyển tunnel (tuỳ chọn).** Số giây ping mất khi tunnel 1 ngừng và router chuyển route sang tunnel 2 (bước 11). Định
+- **Chuyển tunnel (tuỳ chọn).** Số giây ping mất khi tunnel 1 ngừng và router chuyển route sang tunnel 2 (bước 9). Định
   tuyến tĩnh không tự chuyển: phép đo cho thấy cái BGP làm hộ.
-- **Chi phí mỗi giờ phần hybrid.** USD theo usage type của ngày buổi. Đo: Cost Explorer ngày sau buổi (bước 12). Mong
-  đợi: gần bảng hybrid của mục [Chi phí](#chi-phí).
+- **Chi phí mỗi giờ phần hybrid.** USD theo usage type của ngày buổi. Đo: Cost Explorer 24–48 giờ sau buổi (mục
+  [Sau buổi](#sau-buổi)). Mong đợi: gần bảng hybrid của mục [Chi phí](#chi-phí).
 
 ## Tài nguyên
 
@@ -383,16 +396,16 @@ Mỗi root một dòng; số tài nguyên theo phần và theo loại, cùng sơ
 giả.
 
 - [`account`](docs/inventory.md#multi-account-networkingaccount): OU `Infrastructure` và account `svp-network`, chạy từ management
-  một lần (bước 0); account sống qua các buổi.
+  một lần, trước ngày buổi ([Điều kiện trước](#điều-kiện-trước)); account sống qua các buổi.
 - [`core`](docs/inventory.md#multi-account-networkingcore): chia sẻ RAM trong org, Transit Gateway và route table, bốn VPC, NAT
-  Gateway, share RAM, instance thử, private hosted zone và Route 53 Profile; dựng mỗi buổi (bước 3).
+  Gateway, share RAM, instance thử, private hosted zone và Route 53 Profile; dựng mỗi buổi (bước 2).
 - [`hybrid`](docs/inventory.md#multi-account-networkinghybrid): on-prem mô phỏng, Site-to-Site VPN, Resolver endpoint, PrivateLink;
-  dựng sau `core` trong cùng buổi (bước 7), tra tài nguyên của `core` theo tên.
+  dựng sau `core` trong cùng buổi (bước 5), tra tài nguyên của `core` theo tên.
 
 ## Chi phí
 
 Region `ap-southeast-1`, USD, on-demand; Free Tier không tính. Buổi lõi 3 giờ. Nguồn là file Price List công khai của
-AWS ([P1]–[P7]) và trang giá; mọi dòng đọc 2026-11-17.
+AWS ([P1]–[P7]) và trang giá; mọi dòng đọc 2026-11-17, trừ dòng GuardDuty đọc 2026-12-02.
 
 | Tài nguyên | Lượng | Đơn giá | Nguồn | USD/giờ |
 | --- | --- | --- | --- | --- |
@@ -410,9 +423,15 @@ AWS ([P1]–[P7]) và trang giá; mọi dòng đọc 2026-11-17.
 | Reachability Analyzer | 6 phân tích | $0,10 mỗi phân tích | [P1] `APS1-Analysis-Runs` | 0,60 |
 | Dữ liệu qua TGW | ~0,1 GB (SSM Agent, ping, curl) | $0,02 mỗi GB | [P1] `APS1-TransitGateway-Bytes` | ~0,002 |
 | Dữ liệu qua NAT | ~0,1 GB | $0,059 mỗi GB | [P2] | ~0,006 |
+| GuardDuty (phí ẩn) | ≤ 20 000 event CloudTrail, < 0,05 GB flow log và DNS log ở ba account | $4,60 mỗi triệu event; $1,15 mỗi GB | [P5] `APS1-PaidEventsAnalyzed`, `APS1-PaidEventsAnalyzed-Bytes` | < 0,15 |
 
-**Một buổi lõi 3 giờ: ~$3,97** (3 × 1,12 + 0,61). Route 53 Profiles chiếm 2/3 phí mỗi giờ; cặp authorization +
-association không tốn phí giờ. Ai trả phí attachment và dữ liệu giữa ba account thì đọc ở bước 6 của Chạy buổi.
+**Một buổi lõi 3 giờ: ~$4,1** (3 × 1,12 + 0,61 + 0,15). Route 53 Profiles chiếm 2/3 phí mỗi giờ; cặp authorization +
+association không tốn phí giờ. Ai trả phí attachment và dữ liệu giữa ba account thì đọc ở mục [Sau buổi](#sau-buổi).
+
+Dòng GuardDuty là phần tài nguyên của bài kéo theo ([Phí ẩn của nền tổ chức][sc-hidden]): tổ chức bật mọi gói bảo vệ cho mọi
+account, nên GuardDuty đọc CloudTrail của các lệnh Terraform, SSM ở ba account, cùng flow log và DNS log của sáu instance. Gói
+Runtime Monitoring EC2 không tính vì GuardDuty không tự cài agent lên instance; quét malware EBS chỉ chạy khi có finding. Trong 30
+ngày đầu của `svp-network`, phần của account đó bằng 0 (dùng thử [N20]).
 
 Phần hybrid, chạy cùng lõi; Secrets Manager và Elastic Load Balancing từ [P8], [P9], đọc 2026-11-17:
 
@@ -431,7 +450,7 @@ Phần hybrid, chạy cùng lõi; Secrets Manager và Elastic Load Balancing t�
 
 | Theo lượng dùng | Lượng (ước lượng) | Đơn giá | Nguồn | USD/buổi |
 | --- | --- | --- | --- | --- |
-| Reachability Analyzer | 2 phân tích (`prd-to-stg`, `prd-to-site` ở bước 10) | $0,10 mỗi phân tích | [P1] `APS1-Analysis-Runs` | 0,20 |
+| Reachability Analyzer | 2 phân tích (`prd-to-stg-hybrid`, `prd-to-site` ở bước 8) | $0,10 mỗi phân tích | [P1] `APS1-Analysis-Runs` | 0,20 |
 | NLB capacity unit | gần 0 (vài `curl`) | $0,006 mỗi NLCU-giờ | [P8] `APS1-LCUUsage` | ~0 |
 | Truy vấn Resolver | dưới 10 000 | $0,40 mỗi triệu truy vấn | [P3] `APS1-DNS-Queries` | ~0 |
 | Dữ liệu qua TGW, endpoint | ~0,01 GB | $0,02 và $0,01 mỗi GB | [P1] `APS1-TransitGateway-Bytes`, `APS1-VpcEndpoint-Bytes` | ~0 |
@@ -440,13 +459,14 @@ Phần hybrid, chạy cùng lõi; Secrets Manager và Elastic Load Balancing t�
 Dữ liệu từ AWS ra on-prem qua VPN tính như data transfer ra Internet của EC2 [N37]; buổi chỉ vài MB. Bốn ENI của
 Resolver chiếm ba phần tư phí mỗi giờ của phần hybrid; gắn rule vào Profile có sẵn không thêm phí Profile, vốn tính
 theo association với VPC [N19], [P3].
-**Một buổi lõi cộng hybrid 3 giờ: ~$6,2** (lõi ~$3,97 + 3 × 0,68 + 0,20).
+**Một buổi lõi cộng hybrid 3 giờ: ~$6,4** (lõi ~$4,1 + 3 × 0,68 + 0,20).
 
 **Lõi cộng hybrid mỗi giờ: ~$1,80** (1,12 + 0,68).
 
-**Thời gian, ước tính, chưa đo:** dựng `core` và `hybrid` ~30 phút (mỗi root một lượt plan, đọc, apply; bước 8 chờ tunnel tới 10
-phút), đo bước 4 tới 12 ~2 giờ, gỡ và quét sót ~30 phút: cộng ~3 giờ, đúng số giờ các bảng trên tính. Buổi đầu thêm bước 0 (tạo
-account). Mục [Sau buổi](#sau-buổi) thay số ước tính bằng số đo.
+**Thời gian, ước tính, chưa đo:** dựng `core` và `hybrid` ~30 phút (mỗi root một lượt plan, đọc, apply; bước 6 chờ tunnel tới 10
+phút), đo bước 3 tới 8 ~2 giờ (bước 9 tuỳ chọn không tính), gỡ và quét sót ~30 phút: cộng ~3 giờ, đúng số giờ các bảng trên tính;
+trần giờ và mốc gỡ ở bảng tóm tắt đầu trang. Tạo account `svp-network` là việc riêng trước ngày buổi. Mục [Sau buổi](#sau-buổi)
+thay số ước tính bằng số đo.
 
 Phí của `svp-network` để không mỗi tháng (không buổi nào chạy), ước theo cách của [phụ lục
 ADR-0060](https://github.com/anhnvcoder/svp-backend/blob/main/docs/adr/appendix/0060-org-detection-logging.md) §12:
@@ -464,104 +484,232 @@ dùng thử [P6].
 
 ## Điều kiện trước
 
-- [ ] **Code:** bản clone `svp-labs` ở `main`, sau khi PR của bài đã merge; mọi lệnh chạy từ gốc bản clone.
-- [ ] **Công cụ:** AWS CLI v2 kèm Session Manager plugin [N21], Terraform 1.15, `jq`.
-- [ ] **Profile:** `anhnv-sso` (management), `anhnv-stg`, `anhnv-prd` như ở `svp-infra`; `anhnv-network` thêm ở bước 0. Đăng nhập:
-  `aws sso login --no-cli-pager --profile anhnv-sso --region us-east-1`.
-- [ ] **Biến terminal:** `SVP_AWS_MGMT_ACCOUNT_ID`, `SVP_AWS_STG_ACCOUNT_ID`, `SVP_AWS_PRD_ACCOUNT_ID` như ở `svp-infra`;
-  `SVP_AWS_NETWORK_ACCOUNT_ID` từ bước 0.
-- [ ] **Không apply** [`aws/org`](https://github.com/anhnvcoder/svp-infra/tree/main/aws/org) trong buổi (mục
-  [Truy cập dịch vụ trong org](#truy-cập-dịch-vụ-trong-org)).
-- [ ] **Lab chạy trước:** không có.
-- [ ] **Thư mục buổi**, đặt ở terminal của buổi, từ gốc repo:
+Mỗi mục kiểm được trước khi mở buổi; khuôn chung và lý do ở [Kiểm buổi của lab SAP](../docs/session-checks.md). Mọi lệnh
+chạy từ gốc repo `svp-labs`; bản clone `svp-infra` ở đây là `../infra` (clone ở chỗ khác thì đổi đường dẫn). Buổi chạm bốn
+account: management (`anhnv-sso`), `svp-network`, `svp-stg`, `svp-prd`.
+
+- [ ] **Trên máy:** AWS CLI v2, Terraform 1.15, `jq`, `script` (có sẵn trên macOS).
+- [ ] **Mã nguồn:** gốc repo `svp-labs` trên `main`, sau khi PR của bài đã merge.
+- [ ] **Profile** `anhnv-sso` (management), `anhnv-stg`, `anhnv-prd` đã ghi như trang
+  [thiết lập account của `svp-infra`](https://github.com/anhnvcoder/svp-infra/blob/main/docs/runbooks/accounts-setup.md);
+  `anhnv-network` thêm ở mục account `svp-network` dưới đây. Đăng nhập SSO một lần cho mọi profile cùng phiên:
+
+  ```sh
+  AWS_PROFILE=anhnv-sso aws sso login --no-cli-pager --region us-east-1
+  ```
+
+- [ ] **Biến account:** `SVP_AWS_MGMT_ACCOUNT_ID`, `SVP_AWS_STG_ACCOUNT_ID`, `SVP_AWS_PRD_ACCOUNT_ID` export theo
+  [Mở terminal](https://github.com/anhnvcoder/svp-infra/blob/main/docs/runbooks/session-stg.md#mở-terminal) của runbook buổi stg;
+  `SVP_AWS_NETWORK_ACCOUNT_ID` từ state của root `account` (sau lần tạo account dưới đây), không ghi vào file nào:
+
+  ```sh
+  export SVP_AWS_NETWORK_ACCOUNT_ID="$(terraform -chdir=multi-account-networking/account output -raw network_account_id)"
+  ```
+
+- [ ] **Account `svp-network`, lần đầu**, một ngày trước buổi: account mới cần nâng quota vCPU (mục Quota dưới), và AWS có
+  thể xử lý yêu cầu trong vài giờ tới vài ngày. Tạo account là bước gần như không đảo ngược (account đóng còn trong tổ chức
+  tới 90 ngày [N23]). Chép `account/account.auto.tfvars.example` thành `account.auto.tfvars` cùng thư mục (git bỏ qua),
+  điền email chưa account AWS nào dùng, kể cả account đã đóng. Rồi đặt thư mục buổi riêng cho ngày tạo account (ngày đó không
+  tính là buổi: account mới chưa có tài nguyên tính tiền) và plan:
 
   ```sh
   export SVP_LAB_SESSION_DIR="$PWD/.session/multi-account-networking-$(date -u +%Y%m%dT%H%M%SZ)" && mkdir -p "$SVP_LAB_SESSION_DIR"
+  AWS_PROFILE=anhnv-sso terraform -chdir=multi-account-networking/account init -input=false
+
+  AWS_PROFILE=anhnv-sso \
+  TF_VAR_management_account_id="$SVP_AWS_MGMT_ACCOUNT_ID" \
+    terraform -chdir=multi-account-networking/account plan -input=false -out=multi-account-networking-account.tfplan
+  AWS_PROFILE=anhnv-sso terraform -chdir=multi-account-networking/account show -no-color \
+    multi-account-networking-account.tfplan > "$SVP_LAB_SESSION_DIR/multi-account-networking-account-plan.txt"
+  grep -E '^\s*# .* (will|must) be|^Plan:' "$SVP_LAB_SESSION_DIR/multi-account-networking-account-plan.txt"
   ```
 
-  Bản văn bản của mọi plan ghi vào đây (git bỏ qua `.session/`). Terminal mới thì export lại đúng thư mục này, không tạo thư mục
-  mới giữa buổi ([lý do](../docs/terraform-commands.md#thư-mục-buổi)).
+  - **Mong đợi:** mỗi tài nguyên một dòng `will be created` (OU `Infrastructure`, account `svp-network`); dòng `Plan:` bằng dòng
+    của mục [`account`](docs/inventory.md#multi-account-networkingaccount) ở trang inventory. Khác thì dừng, dán các dòng
+    `grep` in ra.
+
+  Kiểm account ngay trước lệnh ghi, rồi apply đúng file plan đã đọc:
+
+  ```sh
+  AWS_PROFILE=anhnv-sso aws sts get-caller-identity --no-cli-pager --query Account --output text --region ap-southeast-1
+  ```
+
+  ```sh
+  AWS_PROFILE=anhnv-sso terraform -chdir=multi-account-networking/account apply -input=false \
+    multi-account-networking-account.tfplan && rm multi-account-networking/account/multi-account-networking-account.tfplan
+  export SVP_AWS_NETWORK_ACCOUNT_ID="$(terraform -chdir=multi-account-networking/account output -raw network_account_id)"
+  echo "$SVP_AWS_NETWORK_ACCOUNT_ID"
+  AWS_PROFILE=anhnv-sso \
+  TF_VAR_management_account_id="$SVP_AWS_MGMT_ACCOUNT_ID" \
+    terraform -chdir=multi-account-networking/account plan -input=false
+  ```
+
+  - **Mong đợi:** lệnh `sts` in đúng `$SVP_AWS_MGMT_ACCOUNT_ID` (khác thì dừng trước apply); `Apply complete!`, số `added`
+    bằng `to add` của plan; `echo` in một id 12 số; plan cuối `No changes.`
+
+- [ ] **Profile `anhnv-network`** (một lần, sau khi tạo account). Identity Center của `svp-infra` chỉ gán permission set cho
+  các account mà `aws/org` biết, nên `svp-network` không có profile SSO như `anhnv-stg`: profile của nó assume
+  `OrganizationAccountAccessRole` từ phiên của `anhnv-sso`, cùng đường mà root `core`, `hybrid` và các root qua role của
+  `svp-infra` đi. Thêm khối dưới vào `~/.aws/config`, thay `<id>` bằng `$SVP_AWS_NETWORK_ACCOUNT_ID`; `aws sso login` của
+  `anhnv-sso` cũng mở phiên cho nó. Kiểm:
+
+  ```ini
+  [profile anhnv-network]
+  source_profile = anhnv-sso
+  role_arn = arn:aws:iam::<id>:role/OrganizationAccountAccessRole
+  region = ap-southeast-1
+  output = json
+  ```
+
+  ```sh
+  AWS_PROFILE=anhnv-network aws sts get-caller-identity --no-cli-pager --query Account --output text --region ap-southeast-1
+  ```
+
+  - **Mong đợi:** đúng `$SVP_AWS_NETWORK_ACCOUNT_ID`.
+
+- [ ] **Không apply** [`aws/org`](https://github.com/anhnvcoder/svp-infra/tree/main/aws/org) trong ngày buổi (mục
+  [Truy cập dịch vụ trong org](#truy-cập-dịch-vụ-trong-org)).
+- [ ] **Trạng thái account** ([Trạng thái account trước buổi][sc-state]). Không buổi nào khác trong ngày UTC hôm nay, ở repo
+  này và ở bản clone `svp-infra`: bài chạm `svp-stg`, `svp-prd`, nên buổi stg, prd hay lab khác cùng ngày làm số Cost Explorer
+  của các account đó không tách được.
+
+  ```sh
+  find .session -maxdepth 1 -name "*-$(date -u +%Y%m%d)T*"
+  (cd ../infra && find .session -maxdepth 1 -name "$(date -u +%Y%m%d)T*")
+  ```
+
+  - **Mong đợi:** không dòng nào (hay `No such file or directory`); dòng của ngày tạo account không tính khi đó là hôm
+    trước. Có dòng: dời buổi sang ngày UTC khác.
+
+  Các account sạch: sweep của đường chính cho stg, prd và management (tài nguyên lab cũng mang tag `Project=svp` mà nó đọc),
+  rồi sweep của bài, đọc cả `svp-network` mà sweep của đường chính không biết:
+
+  ```sh
+  (cd ../infra && aws/scripts/sweep.sh stg && aws/scripts/sweep.sh prd && aws/scripts/sweep.sh mgmt)
+  multi-account-networking/scripts/sweep.sh
+  ```
+
+  - **Mong đợi:** cả hai exit 0; dòng `kept` của lượt đầu là phần đường chính giữ giữa các buổi; lượt sau in
+    `sweep: nothing left`. Còn tài nguyên khác: không mở buổi, dọn trước theo lệnh sweep in ra.
+  - **Dán lại** dòng cuối của mỗi lượt.
+
+- [ ] **Quota** ([Trạng thái account trước buổi][sc-state]). Bài chạy instance `t4g.nano` (2 vCPU mỗi cái): ba ở
+  `svp-network` (probe-egress, router, host), hai ở stg (probe-stg, probe-shared), một ở prd; và tạo ba VPC ở `svp-network`
+  (egress, shared, onprem), một ở mỗi account env. Quota vCPU `Running On-Demand Standard (A, C, D, H, I, M, R, T, Z) instances`
+  mặc định 5 [N43], nên account mới `svp-network` thiếu cho 6 vCPU: apply của `hybrid` sẽ đỏ ở instance thứ ba. VPC mỗi region
+  mặc định 5 [N44], account mới có sẵn VPC mặc định. Các quota khác bài dùng xa mức mặc định: 1 Transit Gateway (5), 2 Elastic
+  IP (5) [N44], [N45]; 1 VPN, 1 customer gateway (50) [N46]; 2 Resolver endpoint (4), 1 Profile (5) [N32]. Đọc mức đang áp, số
+  VPC và instance đang chạy ở ba account:
+
+  ```sh
+  vcpu='Running On-Demand Standard (A, C, D, H, I, M, R, T, Z) instances'
+  for p in anhnv-network anhnv-stg anhnv-prd; do
+    echo "== $p"
+    for q in 'vpc|VPCs per Region' "ec2|$vcpu"; do
+      code=$(AWS_PROFILE=$p aws --no-cli-pager service-quotas list-aws-default-service-quotas --region ap-southeast-1 \
+        --service-code "${q%%|*}" --query "Quotas[?QuotaName=='${q#*|}'].QuotaCode | [0]" --output text)
+      AWS_PROFILE=$p aws --no-cli-pager service-quotas get-service-quota --region ap-southeast-1 \
+        --service-code "${q%%|*}" --quota-code "$code" --query 'Quota.[QuotaName,Value]' --output text 2>/dev/null \
+        || AWS_PROFILE=$p aws --no-cli-pager service-quotas get-aws-default-service-quota --region ap-southeast-1 \
+          --service-code "${q%%|*}" --quota-code "$code" --query 'Quota.[QuotaName,Value]' --output text
+    done
+    AWS_PROFILE=$p aws --no-cli-pager ec2 describe-vpcs --region ap-southeast-1 --query 'length(Vpcs)' --output text
+    AWS_PROFILE=$p aws --no-cli-pager ec2 describe-instances --region ap-southeast-1 --output text \
+      --filters Name=instance-state-name,Values=pending,running --query 'length(Reservations[].Instances[])'
+  done
+  ```
+
+  - **Mong đợi:** mỗi account bốn dòng: `VPCs per Region` với một số, quota vCPU với một số, số VPC đang có, số instance đang
+    chạy. Cần: quota VPC lớn hơn số VPC đang có ít nhất 3 ở `svp-network`, 1 ở stg, prd; quota vCPU ít nhất 6 ở
+    `svp-network`, 4 ở stg, 2 ở prd, cộng 2 cho mỗi instance đang chạy (account sạch thì 0). Khi `get-service-quota` báo
+    `NoSuchResourceException` (account chưa có mức áp riêng), vòng tự đọc mức mặc định.
+  - **Thiếu** (chắc chắn với vCPU của `svp-network` mới): xin thêm, rồi đọc trạng thái tới khi `APPROVED`; chưa `APPROVED`
+    thì không mở buổi.
+
+    ```sh
+    vcpu='Running On-Demand Standard (A, C, D, H, I, M, R, T, Z) instances'
+    code=$(AWS_PROFILE=anhnv-network aws --no-cli-pager service-quotas list-aws-default-service-quotas \
+      --region ap-southeast-1 --service-code ec2 --query "Quotas[?QuotaName=='$vcpu'].QuotaCode | [0]" --output text)
+    AWS_PROFILE=anhnv-network aws --no-cli-pager service-quotas request-service-quota-increase --region ap-southeast-1 \
+      --service-code ec2 --quota-code "$code" --desired-value 8 --query 'RequestedQuota.[Status,DesiredValue]' --output text
+    AWS_PROFILE=anhnv-network aws --no-cli-pager service-quotas list-requested-service-quota-change-history-by-quota \
+      --region ap-southeast-1 --service-code ec2 --quota-code "$code" --query 'RequestedQuotas[].[Status,DesiredValue]' \
+      --output text
+    ```
+
+    8 vCPU: 6 bài cần, dư một instance `t4g.nano`. Thiếu VPC: cùng khuôn với mã của `VPCs per Region`.
+  - **Dán lại** output.
+
+- [ ] **Loại instance** ([Kiểm loại instance và version][sc-types]). Mọi VPC đặt ở zone ID của biến `availability_zone_id`
+  (mặc định `apse1-az1`; zone ID chỉ cùng một zone vật lý ở mọi account [N22]), mọi instance là `t4g.nano`. Mỗi account một
+  dòng các zone ID có loại đó:
+
+  ```sh
+  for p in anhnv-network anhnv-stg anhnv-prd; do
+    AWS_PROFILE=$p aws --no-cli-pager ec2 describe-instance-type-offerings --region ap-southeast-1 \
+      --location-type availability-zone-id --filters Name=instance-type,Values=t4g.nano \
+      --query 'sort(InstanceTypeOfferings[].Location)' --output text
+  done
+  ```
+
+  - **Mong đợi:** ba dòng, dòng nào cũng có `apse1-az1`.
+  - **Thiếu:** chọn một zone ID có ở cả ba dòng, rồi thêm dòng `TF_VAR_availability_zone_id="<zone ID đó>" \` dưới dòng
+    `AWS_PROFILE=anhnv-sso \` của mọi lệnh `plan` của `core` và `hybrid` trong buổi (validation của biến nhận mọi `apse1-azN`);
+    lệnh `apply` đọc giá trị từ file plan. Số tài nguyên không đổi theo zone.
+  - **Dán lại** output.
+
+- [ ] **Plugin Session Manager** ([Plugin Session Manager][sc-plugin]): bước 4, 6, 7, 8, 9 mở `ssm start-session` tới
+  instance, nên plugin phải đủ mới:
+
+  ```sh
+  (cd ../infra && aws/scripts/preflight.sh plugin)
+  ```
+
+  - **Mong đợi:** dòng `ok    session-manager-plugin …`, exit 0. `FAIL`: cài bản hiện tại theo link trong dòng đó.
+
+- [ ] **Thư mục buổi** ([`terraform-commands.md`](../docs/terraform-commands.md#thư-mục-buổi)) và hàm `mark` ghi mốc vào
+  `timeline.tsv` ([Mốc thời gian của buổi][sc-mark]), cùng terminal với mọi lệnh sau. Terminal mới thì export lại đúng thư
+  mục này và định nghĩa lại `mark`, không tạo thư mục mới giữa buổi.
+
+  ```sh
+  export SVP_LAB_SESSION_DIR="$PWD/.session/multi-account-networking-$(date -u +%Y%m%dT%H%M%SZ)" && mkdir -p "$SVP_LAB_SESSION_DIR"
+  mark() { printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" "$1" >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"; }
+  ```
+
+- [ ] **Kiểm account** trước lệnh ghi đầu tiên; mốc `session-start` chỉ ghi khi lệnh đọc account exit 0. Dán lại output; nó
+  phải bằng `$SVP_AWS_MGMT_ACCOUNT_ID`, khác thì dừng: profile đăng nhập account khác.
+
+  ```sh
+  AWS_PROFILE=anhnv-sso aws sts get-caller-identity --no-cli-pager --query Account --output text --region ap-southeast-1 \
+    && mark session-start
+  ```
+
+- [ ] **Lab chạy trước:** không cần; bài không đọc tài nguyên của lab khác.
 
 ## Chạy buổi
 
 Người học chạy mọi lệnh dưới đây; AI không chạy lệnh nào chạm AWS. Lệnh `terraform` theo khuôn của
 [`docs/terraform-commands.md`](../docs/terraform-commands.md): `plan -out`, `show` ra thư mục buổi, đọc, rồi `apply` đúng file plan
-đó; lý do từng phần và cách đọc plan ở trang đó. Bước nào khác mong đợi thì dừng, dán output, không đi tiếp.
+đó; lý do từng phần và cách đọc plan ở trang đó. Thứ tự dựng là `core` rồi `hybrid`; [Dọn dẹp](#dọn-dẹp) gỡ ngược lại.
 
-**0. Lần đầu: account `svp-network`.** Tạo account là bước gần như không đảo ngược (account đóng còn trong org tới 90
-ngày [N23]). Chép `account/account.auto.tfvars.example` thành `account.auto.tfvars` cùng thư mục (git bỏ qua), điền email chưa
-account AWS nào dùng, kể cả account đã đóng. Rồi plan:
+Mốc của buổi ghi bằng hàm `mark` của [Điều kiện trước](#điều-kiện-trước), chỉ khi lệnh của bước exit 0. Giữa các bước, xem
+đã qua bao nhiêu phút từ `session-start` bằng lệnh của [Trần giờ và mốc gỡ][sc-cap]: tới **mốc gỡ** 240 phút thì sang
+[Dọn dẹp](#dọn-dẹp) dù phép đo chưa xong, ghi số đo dở như vậy. Lệnh nào đỏ: tra [Lỗi apply đã biết](#lỗi-apply-đã-biết) trước
+khi chạy lại. Số đo ghi vào thư mục buổi: dòng của `reachability.sh` vào `measure.txt`, mỗi phiên SSM nguyên văn vào
+`ssm-<máy>.log` (lệnh `script` của macOS ghi cả phần gõ lẫn output).
 
-```sh
-AWS_PROFILE=anhnv-sso terraform -chdir=multi-account-networking/account init -input=false
-
-AWS_PROFILE=anhnv-sso \
-TF_VAR_management_account_id="$SVP_AWS_MGMT_ACCOUNT_ID" \
-  terraform -chdir=multi-account-networking/account plan -input=false -out=multi-account-networking-account.tfplan
-AWS_PROFILE=anhnv-sso terraform -chdir=multi-account-networking/account show -no-color multi-account-networking-account.tfplan \
-  > "$SVP_LAB_SESSION_DIR/multi-account-networking-account-plan.txt"
-grep -E '^\s*# .* (will|must) be|^Plan:' "$SVP_LAB_SESSION_DIR/multi-account-networking-account-plan.txt"
-```
-
-- **Mong đợi:** mỗi tài nguyên một dòng `will be created` (OU `Infrastructure`, account `svp-network`); dòng `Plan:` bằng dòng của
-  mục [`account`](docs/inventory.md#multi-account-networkingaccount) ở trang inventory.
-- **Bẫy:** khác thì dừng, dán các dòng `grep` in ra.
-
-Kiểm account ngay trước lệnh ghi:
+**1. Bật trusted access của Reachability Analyzer** (chia sẻ RAM bật ở bước 2, cùng apply):
 
 ```sh
-AWS_PROFILE=anhnv-sso aws sts get-caller-identity --no-cli-pager --query Account --output text --region ap-southeast-1
-```
-
-Số in ra phải bằng `$SVP_AWS_MGMT_ACCOUNT_ID`; khác thì dừng. Rồi apply đúng file plan đã đọc:
-
-```sh
-AWS_PROFILE=anhnv-sso terraform -chdir=multi-account-networking/account apply -input=false multi-account-networking-account.tfplan \
-  && rm multi-account-networking/account/multi-account-networking-account.tfplan
-export SVP_AWS_NETWORK_ACCOUNT_ID="$(AWS_PROFILE=anhnv-sso terraform -chdir=multi-account-networking/account \
-  output -raw network_account_id)"
-echo "$SVP_AWS_NETWORK_ACCOUNT_ID"
-AWS_PROFILE=anhnv-sso \
-TF_VAR_management_account_id="$SVP_AWS_MGMT_ACCOUNT_ID" \
-  terraform -chdir=multi-account-networking/account plan -input=false
-```
-
-- **Mong đợi:** `Apply complete!`, số `added` bằng `to add` của plan; `echo` in một id 12 số; plan cuối `No changes.`
-- **Việc tay:** đặt `SVP_AWS_NETWORK_ACCOUNT_ID` ở mọi terminal của các buổi sau. Thêm profile của account mới vào `~/.aws/config`
-  (một lần; chỉ dùng cho lệnh quét sót), thay `<id>` bằng id vừa in:
-
-```ini
-[profile anhnv-network]
-source_profile = anhnv-sso
-role_arn = arn:aws:iam::<id>:role/OrganizationAccountAccessRole
-region = ap-southeast-1
-```
-
-**1. Zone có `t4g.nano`.** Mọi VPC ở zone ID của biến `availability_zone_id` (mặc định `apse1-az1`):
-
-```sh
-AWS_PROFILE=anhnv-stg aws ec2 describe-instance-type-offerings --no-cli-pager --location-type availability-zone-id \
-  --filters Name=instance-type,Values=t4g.nano --region ap-southeast-1 --query 'InstanceTypeOfferings[].Location' \
-  --output text
-```
-
-Lệnh liệt kê các zone ID có loại instance đó [N22]. Không thấy `apse1-az1` thì thêm dòng
-`TF_VAR_availability_zone_id="<zone ID có trong danh sách>" \` dưới dòng `AWS_PROFILE=anhnv-sso \` của mọi lệnh `plan` của `core`
-và `hybrid` trong buổi; lệnh `apply` đọc giá trị từ file plan. Số tài nguyên không đổi theo zone.
-
-**2. Bật trusted access của Reachability Analyzer** (chia sẻ RAM bật ở bước 3, cùng apply):
-
-```sh
-AWS_PROFILE=anhnv-sso aws sts get-caller-identity --no-cli-pager --query Account --output text --region ap-southeast-1
 AWS_PROFILE=anhnv-sso aws ec2 enable-reachability-analyzer-organization-sharing --no-cli-pager --region ap-southeast-1
 AWS_PROFILE=anhnv-sso aws organizations list-aws-service-access-for-organization --no-cli-pager --region us-east-1 \
   --query 'EnabledServicePrincipals[].ServicePrincipal' --output text
 ```
 
-Dòng đầu bằng `$SVP_AWS_MGMT_ACCOUNT_ID`. Lệnh cuối phải có `reachabilityanalyzer.networkinsights.amazonaws.com`; bật có
-thể mất vài phút [N5]. Dán lại output nếu thiếu.
+- **Mong đợi:** lệnh sau có `reachabilityanalyzer.networkinsights.amazonaws.com`; bật có thể mất vài phút [N5]. Dán lại output
+  nếu thiếu.
 
-**3. Dựng `core`:**
+**2. Dựng `core`:**
 
 ```sh
 AWS_PROFILE=anhnv-sso terraform -chdir=multi-account-networking/core init -input=false
@@ -581,11 +729,12 @@ grep -E '^\s*# .* (will|must) be|^Plan:' "$SVP_LAB_SESSION_DIR/multi-account-net
   [`core`](docs/inventory.md#multi-account-networkingcore) ở trang inventory.
 - **Bẫy:** dừng và dán các dòng đó khi có `change`, `destroy`, hay provider báo account không nằm trong `allowed_account_ids`.
 
-Rồi apply đúng file plan đã đọc, và plan lại để kiểm:
+Rồi apply đúng file plan đã đọc giữa hai mốc `apply-start`, `core-applied`, và plan lại để kiểm:
 
 ```sh
+mark apply-start
 AWS_PROFILE=anhnv-sso terraform -chdir=multi-account-networking/core apply -input=false multi-account-networking-core.tfplan \
-  && rm multi-account-networking/core/multi-account-networking-core.tfplan
+  && rm multi-account-networking/core/multi-account-networking-core.tfplan && mark core-applied
 AWS_PROFILE=anhnv-sso \
 TF_VAR_management_account_id="$SVP_AWS_MGMT_ACCOUNT_ID" \
 TF_VAR_network_account_id="$SVP_AWS_NETWORK_ACCOUNT_ID" \
@@ -595,38 +744,45 @@ TF_VAR_prd_account_id="$SVP_AWS_PRD_ACCOUNT_ID" \
 ```
 
 - **Mong đợi:** `Apply complete!`, số `added` bằng `to add` của plan; plan cuối `No changes.`
-- **Việc tay:** ghi mốc giờ bắt đầu buổi (UTC) cho bước 6.
+- **Bẫy:** chỉ `aws_instance.this` của một hay nhiều `module.probe_*` `must be replaced` vì `ami`: AMI Amazon Linux mới ra giữa
+  hai plan (instance đọc AMI từ tham số SSM mỗi lần plan); không apply, đi tiếp. Mọi dòng đổi khác là lỗi code: không apply,
+  dán plan, đo tiếp.
 
-**4. Reachability Analyzer** (sáu phân tích, ~$0,60):
+**3. Reachability Analyzer** (sáu phân tích, ~$0,60). Hàm `ra` chạy `reachability.sh` bằng `anhnv-sso` và chép dòng kết quả vào
+`measure.txt`:
 
 ```sh
-P="$(AWS_PROFILE=anhnv-sso terraform -chdir=multi-account-networking/core output -json probes)"
-IGW="$(AWS_PROFILE=anhnv-sso terraform -chdir=multi-account-networking/core output -raw internet_gateway_arn)"
+P="$(terraform -chdir=multi-account-networking/core output -json probes)"
+IGW="$(terraform -chdir=multi-account-networking/core output -raw internet_gateway_arn)"
 arn() { jq -r --arg k "$1" '.[$k].instance_arn' <<<"$P"; }
-R=multi-account-networking/scripts/reachability.sh
-AWS_PROFILE=anhnv-sso $R stg-to-prd "$(arn stg)" "$(arn prd)" 80 unreachable
-AWS_PROFILE=anhnv-sso $R prd-to-stg "$(arn prd)" "$(arn stg)" 80 unreachable
-AWS_PROFILE=anhnv-sso $R prd-to-shared "$(arn prd)" "$(arn shared)" 80 unreachable
-AWS_PROFILE=anhnv-sso $R stg-to-shared "$(arn stg)" "$(arn shared)" 80 reachable
-AWS_PROFILE=anhnv-sso $R stg-to-internet "$(arn stg)" "$IGW" 443 reachable
-AWS_PROFILE=anhnv-sso $R prd-to-internet "$(arn prd)" "$IGW" 443 reachable
+ra() { AWS_PROFILE=anhnv-sso multi-account-networking/scripts/reachability.sh "$@" 2>&1 \
+  | tee -a "${SVP_LAB_SESSION_DIR:?}/measure.txt"; }
+ra stg-to-prd "$(arn stg)" "$(arn prd)" 80 unreachable
+ra prd-to-stg "$(arn prd)" "$(arn stg)" 80 unreachable
+ra prd-to-shared "$(arn prd)" "$(arn shared)" 80 unreachable
+ra stg-to-shared "$(arn stg)" "$(arn shared)" 80 reachable
+ra stg-to-internet "$(arn stg)" "$IGW" 443 reachable
+ra prd-to-internet "$(arn prd)" "$IGW" 443 reachable
 ```
 
-Dán lại sáu dòng. Mọi dòng phải `verdict=PASS`; ba dòng `unreachable` có mã giải thích (khác `-`), dán lại để đối chiếu
-với bảng route ở mục Thiết kế.
+- **Mong đợi:** sáu dòng `verdict=PASS`; ba dòng `unreachable` có mã giải thích (khác `-`). Dán lại sáu dòng để đối chiếu với
+  bảng route ở mục Thiết kế.
 
-**5. Đo trong phiên SSM.** Mở phiên tới probe-stg (thoát bằng `exit`):
+**4. Đo trong phiên SSM.** Hàm `ssm` mở phiên Session Manager tới một instance và ghi nguyên văn phiên vào `ssm-<tên>.log` của
+thư mục buổi (thoát bằng `exit`). In địa chỉ của các probe và IP của NAT, rồi mở phiên tới probe-stg:
 
 ```sh
+ssm() { script -q -a "${SVP_LAB_SESSION_DIR:?}/ssm-$1.log" \
+  aws --profile "$2" ssm start-session --no-cli-pager --target "$3" --region ap-southeast-1; }
 echo "$P" | jq -r 'to_entries[] | "\(.key) \(.value.private_ip)"'
-AWS_PROFILE=anhnv-sso terraform -chdir=multi-account-networking/core output -raw nat_public_ip
-AWS_PROFILE=anhnv-stg aws ssm start-session --no-cli-pager --target "$(jq -r .stg.instance_id <<<"$P")" \
-  --region ap-southeast-1
+terraform -chdir=multi-account-networking/core output -raw nat_public_ip
+ssm probe-stg anhnv-stg "$(jq -r .stg.instance_id <<<"$P")"
 ```
 
-Trong phiên (thay `<ip shared>`, `<ip prd>` bằng địa chỉ in ở lệnh đầu):
+Trong phiên (thay `<ip shared>`, `<ip prd>` bằng địa chỉ in ở lệnh `echo`):
 
 ```sh
+date -u
 curl -sS -m 5 https://checkip.amazonaws.com
 ping -c 3 -W 2 <ip shared>
 ping -c 3 -W 2 <ip prd>
@@ -636,50 +792,36 @@ getent hosts shared-probe.net.svp.example
 getent hosts shared-probe.nonprd.svp.example
 ```
 
-Mong đợi: `curl checkip` in đúng `nat_public_ip`; ping shared mất 0%, ping prd mất 100%; `curl` tới shared báo
-`Connection refused` (gói tới nơi, không gì nghe cổng 80), tới prd báo hết giờ; hai `getent` in địa chỉ của
-probe-shared. Lặp ở probe-prd (`AWS_PROFILE=anhnv-prd`, `.prd.instance_id`): `curl checkip` in `nat_public_ip`, ping stg
-và shared mất 100%, `getent hosts shared-probe.net.svp.example` in địa chỉ, `getent hosts
-shared-probe.nonprd.svp.example` không in gì. Lặp `curl checkip` ở probe-shared (`AWS_PROFILE=anhnv-stg`,
-`.shared.instance_id`). Chủ của subnet chứa probe-shared, đọc từ stg:
+- **Mong đợi:** `curl checkip` in đúng `nat_public_ip`; ping shared mất 0%, ping prd mất 100%; `curl` tới shared báo
+  `Connection refused` (gói tới nơi, không gì nghe cổng 80), tới prd báo hết giờ; hai `getent` in địa chỉ của probe-shared.
+
+Lặp ở probe-prd (`ssm probe-prd anhnv-prd "$(jq -r .prd.instance_id <<<"$P")"`): `curl checkip` in `nat_public_ip`, ping stg
+và shared mất 100%, `getent hosts shared-probe.net.svp.example` in địa chỉ, `getent hosts shared-probe.nonprd.svp.example` không
+in gì. Lặp `curl checkip` ở probe-shared (`ssm probe-shared anhnv-stg "$(jq -r .shared.instance_id <<<"$P")"`). Chủ của subnet
+chứa probe-shared, đọc từ stg:
 
 ```sh
-S=$(AWS_PROFILE=anhnv-stg aws ec2 describe-instances --no-cli-pager \
+SUB=$(AWS_PROFILE=anhnv-stg aws ec2 describe-instances --no-cli-pager \
   --instance-ids "$(jq -r .shared.instance_id <<<"$P")" --region ap-southeast-1 \
   --query 'Reservations[0].Instances[0].SubnetId' --output text)
-AWS_PROFILE=anhnv-stg aws ec2 describe-subnets --no-cli-pager --subnet-ids "$S" --region ap-southeast-1 \
+AWS_PROFILE=anhnv-stg aws ec2 describe-subnets --no-cli-pager --subnet-ids "$SUB" --region ap-southeast-1 \
   --query 'Subnets[0].OwnerId' --output text
 ```
 
-Số in ra bằng `$SVP_AWS_NETWORK_ACCOUNT_ID`. Dán lại mọi output.
+- **Mong đợi:** số in ra bằng `$SVP_AWS_NETWORK_ACCOUNT_ID`. Dán lại mọi output.
 
 **Khi mất phiên SSM:** SSM Agent ra Internet qua egress tập trung, nên route của TGW, VPC egress hay NAT hỏng thì phiên
-cũng hỏng. Control plane (Terraform, console) không đi qua đường đó: chạy `reachability.sh ... stg-to-internet` để thấy
-chỗ đứt, sửa code rồi plan, apply lại `core` như bước 3. Cần vào instance khi egress còn hỏng thì thêm endpoint interface `ssm`,
-`ssmmessages`, `ec2messages` vào VPC đó [N14] ($0,013 mỗi endpoint-giờ [P1] `APS1-VpcEndpoint-Hours`, ba endpoint ~$0,04
+cũng hỏng. Control plane (Terraform, console) không đi qua đường đó: chạy `ra stg-to-internet "$(arn stg)" "$IGW" 443 reachable`
+để thấy chỗ đứt, sửa code rồi plan, apply lại `core` như bước 2. Cần vào instance khi egress còn hỏng thì thêm endpoint interface
+`ssm`, `ssmmessages`, `ec2messages` vào VPC đó [N14] ($0,013 mỗi endpoint-giờ [P1] `APS1-VpcEndpoint-Hours`, ba endpoint ~$0,04
 mỗi giờ), gỡ khi xong.
-
-**6. Chi phí thật** (ngày sau buổi, thay `<ngày>` bằng ngày UTC của buổi, `<ngày sau>` bằng ngày kế tiếp):
-
-```sh
-AWS_PROFILE=anhnv-sso aws ce get-cost-and-usage --no-cli-pager --time-period Start=<ngày>,End=<ngày sau> \
-  --granularity DAILY \
-  --metrics UnblendedCost --group-by Type=DIMENSION,Key=LINKED_ACCOUNT Type=DIMENSION,Key=USAGE_TYPE \
-  --region us-east-1 \
-  --filter '{"Dimensions":{"Key":"USAGE_TYPE","Values":["APS1-TransitGateway-Hours","APS1-TransitGateway-Bytes",
-"APS1-NatGateway-Hours","APS1-NatGateway-Bytes","APS1-DNS-ProfileBasePackage","APS1-Analysis-Runs","APS1-BoxUsage:t4g.nano"]}}'
-```
-
-Dán lại bảng. Cộng các dòng và so với bảng Chi phí; chạy vào ngày không có buổi `svp-infra` nào (bastion của đường chính
-cũng là `t4g.nano`).
 
 ### Phần hybrid
 
-Sau bước 5, cùng buổi, khi `core` còn sống: thứ tự dựng là `account` (một lần) → `core` → `hybrid`; mục
-[Dọn dẹp](#dọn-dẹp) gỡ `hybrid` trước `core`. Cùng các biến terminal và thư mục buổi; thêm dòng `TF_VAR_availability_zone_id`
-vào lệnh `plan` như ở `core` nếu bước 1 đã đổi zone.
+Sau bước 4, cùng buổi, khi `core` còn sống. Cùng các biến terminal, thư mục buổi và hàm `mark`, `ra`, `ssm`; thêm dòng
+`TF_VAR_availability_zone_id` vào lệnh `plan` như ở `core` nếu đã đổi zone.
 
-**7. Dựng `hybrid`:**
+**5. Dựng `hybrid`:**
 
 ```sh
 AWS_PROFILE=anhnv-sso terraform -chdir=multi-account-networking/hybrid init -input=false
@@ -699,12 +841,13 @@ grep -E '^\s*# .* (will|must) be|^Plan:' "$SVP_LAB_SESSION_DIR/multi-account-net
 - **Bẫy:** dừng và dán các dòng đó khi có `change`, `destroy`, hay data source báo không tìm thấy tài nguyên của `core` (chưa dựng
   `core`, hay tên lệch mục [Tham chiếu](#tham-chiếu)).
 
-Kiểm account rồi apply đúng file plan đã đọc, và plan lại để kiểm:
+Apply đúng file plan đã đọc giữa hai mốc `hybrid-apply-start`, `apply-end`, và plan lại để kiểm:
 
 ```sh
-AWS_PROFILE=anhnv-sso aws sts get-caller-identity --no-cli-pager --query Account --output text --region ap-southeast-1
-AWS_PROFILE=anhnv-sso terraform -chdir=multi-account-networking/hybrid apply -input=false multi-account-networking-hybrid.tfplan \
-  && rm multi-account-networking/hybrid/multi-account-networking-hybrid.tfplan
+mark hybrid-apply-start
+AWS_PROFILE=anhnv-sso terraform -chdir=multi-account-networking/hybrid apply -input=false \
+  multi-account-networking-hybrid.tfplan && rm multi-account-networking/hybrid/multi-account-networking-hybrid.tfplan \
+  && mark apply-end
 AWS_PROFILE=anhnv-sso \
 TF_VAR_network_account_id="$SVP_AWS_NETWORK_ACCOUNT_ID" \
 TF_VAR_stg_account_id="$SVP_AWS_STG_ACCOUNT_ID" \
@@ -712,43 +855,37 @@ TF_VAR_prd_account_id="$SVP_AWS_PRD_ACCOUNT_ID" \
   terraform -chdir=multi-account-networking/hybrid plan -input=false
 ```
 
-- **Mong đợi:** dòng đầu bằng `$SVP_AWS_MGMT_ACCOUNT_ID` (khác thì dừng trước apply); `Apply complete!`, số `added` bằng `to add`
-  của plan; plan cuối `No changes.`
-- **Việc tay:** ghi mốc giờ (UTC) cho bước 12.
+- **Mong đợi:** `Apply complete!`, số `added` bằng `to add` của plan; plan cuối `No changes.`
+- **Bẫy:** `module.site.aws_instance.router` hay `.host` `must be replaced` vì `ami`: như bẫy của bước 2, không apply, đi tiếp.
 
-**8. Tunnel UP** (vài phút sau apply, router cần cài gói và dựng tunnel):
+**6. Tunnel UP** (vài phút sau apply, router cần cài gói và dựng tunnel):
 
 ```sh
-O=multi-account-networking/hybrid
-S="$(AWS_PROFILE=anhnv-sso terraform -chdir=$O output -json site)"
+S="$(terraform -chdir=multi-account-networking/hybrid output -json site)"
 AWS_PROFILE=anhnv-network aws ec2 describe-vpn-connections --no-cli-pager --region ap-southeast-1 \
-  --vpn-connection-ids "$(AWS_PROFILE=anhnv-sso terraform -chdir=$O output -raw vpn_connection_id)" \
-  --query 'VpnConnections[0].VgwTelemetry[].[OutsideIpAddress,Status,StatusMessage]' --output text
+  --vpn-connection-ids "$(terraform -chdir=multi-account-networking/hybrid output -raw vpn_connection_id)" \
+  --query 'VpnConnections[0].VgwTelemetry[].[OutsideIpAddress,Status,StatusMessage]' --output text \
+  | awk -v t="$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{ print t "\ttunnel-status\t" $0 }' \
+  | tee -a "${SVP_LAB_SESSION_DIR:?}/measure.txt"
 ```
 
-Mong đợi hai dòng `UP`. Còn `DOWN` sau 10 phút thì mở phiên tới router:
+- **Mong đợi:** hai dòng `UP`. Còn `DOWN` sau 10 phút thì mở phiên tới router:
+  `ssm router anhnv-network "$(jq -r .router.instance_id <<<"$S")"`. Trong phiên, dán lại output của:
 
-```sh
-AWS_PROFILE=anhnv-network aws ssm start-session --no-cli-pager --target "$(jq -r .router.instance_id <<<"$S")" \
-  --region ap-southeast-1
-```
-
-Trong phiên, dán lại output của:
-
-```sh
-sudo tail -n 30 /var/log/cloud-init-output.log
-sudo ipsec trafficstatus
-ip route show 10.64.0.0/16
-```
+  ```sh
+  sudo tail -n 30 /var/log/cloud-init-output.log
+  sudo ipsec trafficstatus
+  ip route show 10.64.0.0/16
+  ```
 
 Dòng `no key for tunnel …` nghĩa là secret có cấu trúc khác cái script nhận: dòng đó chỉ in tên khoá JSON, không in giá
 trị. Sửa hàm `key_for` của script khởi động
-([`router.sh.tftpl`](modules/onprem-site/templates/router.sh.tftpl)), rồi chạy lại plan, `show`, apply của bước 7: user data
+([`router.sh.tftpl`](modules/onprem-site/templates/router.sh.tftpl)), rồi chạy lại plan, `show`, apply của bước 5: user data
 đổi nên plan thay router (`module.site.aws_instance.router must be replaced`, `user_data_replace_on_change`), chỗ thay này là
 mong đợi.
 
-Thay router mà không đổi code (router đã khởi động lại, mất VTI và route): plan của bước 7 thêm `-replace`, rồi `show`, đọc, apply
-như bước 7:
+Thay router mà không đổi code (router đã khởi động lại, mất VTI và route): plan của bước 5 thêm `-replace`, rồi `show`, đọc, apply
+như bước 5:
 
 ```sh
 AWS_PROFILE=anhnv-sso \
@@ -759,73 +896,89 @@ TF_VAR_prd_account_id="$SVP_AWS_PRD_ACCOUNT_ID" \
   -out=multi-account-networking-hybrid.tfplan
 ```
 
-Mong đợi: chỉ `module.site.aws_instance.router` `must be replaced`.
+- **Mong đợi:** chỉ `module.site.aws_instance.router` `must be replaced`.
 
-**9. Gói tin và DNS hai chiều.** Mở phiên tới host:
+**7. Gói tin và DNS hai chiều.** In địa chỉ của probe-stg rồi mở phiên tới host:
 
 ```sh
-AWS_PROFILE=anhnv-sso terraform -chdir=multi-account-networking/core output -json probes | jq -r '.stg.private_ip'
-AWS_PROFILE=anhnv-network aws ssm start-session --no-cli-pager --target "$(jq -r .host.instance_id <<<"$S")" \
-  --region ap-southeast-1
+jq -r '.stg.private_ip' <<<"$P"
+ssm host anhnv-network "$(jq -r .host.instance_id <<<"$S")"
 ```
 
 Trong phiên (thay `<ip stg>` bằng địa chỉ in ở lệnh đầu):
 
 ```sh
+date -u
 ping -c 3 -W 2 <ip stg>
 curl -sS -m 3 http://<ip stg>/
 dig @192.168.0.10 shared-probe.net.svp.example +short
 dig @192.168.0.10 host.onprem.svp.example +short
 ```
 
-Mong đợi: ping mất 0%; `curl` báo `Connection refused`; `dig` đầu in địa chỉ của probe-shared, `dig` sau in
-`192.168.1.10`. Rồi trong phiên SSM của probe-stg (lệnh mở phiên ở bước 5):
+- **Mong đợi:** ping mất 0%; `curl` báo `Connection refused`; `dig` đầu in địa chỉ của probe-shared, `dig` sau in
+  `192.168.1.10`.
+
+Rồi trong phiên của probe-stg (`ssm probe-stg …` như bước 4):
 
 ```sh
+date -u
 ping -c 3 -W 2 192.168.1.10
 curl -sS -m 3 http://192.168.1.10/
 getent hosts router.onprem.svp.example
 ```
 
-Mong đợi: ping mất 0%; `curl` báo `Connection refused`; `getent` in `192.168.0.10`. Lặp `getent` ở probe-prd: cũng in
-`192.168.0.10`. Dán lại mọi output.
+- **Mong đợi:** ping mất 0%; `curl` báo `Connection refused`; `getent` in `192.168.0.10`. Lặp `getent` ở probe-prd: cũng in
+  `192.168.0.10`. Dán lại mọi output.
 
-**10. PrivateLink và cách ly của prd:**
+**8. PrivateLink và cách ly của prd.** Dùng `P`, `arn`, `ra` của bước 3 và `S` của bước 6 (terminal mới thì chạy lại các dòng
+đầu của hai bước đó):
 
 ```sh
-AWS_PROFILE=anhnv-sso terraform -chdir=multi-account-networking/hybrid output -raw service_dns_name
-AWS_PROFILE=anhnv-sso $R prd-to-stg "$(arn prd)" "$(arn stg)" 80 unreachable
-AWS_PROFILE=anhnv-sso $R prd-to-site "$(arn prd)" "$(jq -r .host.instance_arn <<<"$S")" 443 unreachable
+terraform -chdir=multi-account-networking/hybrid output -raw service_dns_name
+ra prd-to-stg-hybrid "$(arn prd)" "$(arn stg)" 80 unreachable
+ra prd-to-site "$(arn prd)" "$(jq -r .host.instance_arn <<<"$S")" 443 unreachable
 ```
 
-Hai lệnh sau dùng `R`, `arn` của bước 4 và `S` của bước 8 (chạy lại các dòng đầu của hai bước đó nếu terminal mới).
-Trong phiên SSM của probe-stg:
+Trong phiên của probe-stg:
 
 ```sh
 curl -sS -m 5 http://<service_dns_name>/
 ```
 
-Mong đợi: `curl` in `svp-lab-net-svc`; hai dòng `reachability.sh` có `verdict=PASS` và mã giải thích (khác `-`), dán
-lại để đối chiếu với route của `svp-lab-net-rt-prd`. `curl` hết giờ thì dán lại output của:
+- **Mong đợi:** `curl` in `svp-lab-net-svc`; hai dòng `ra` có `verdict=PASS` và mã giải thích (khác `-`), dán lại để đối chiếu
+  với route của `svp-lab-net-rt-prd`. `curl` hết giờ thì dán lại output của:
+
+  ```sh
+  AWS_PROFILE=anhnv-prd aws elbv2 describe-target-health --no-cli-pager --region ap-southeast-1 \
+    --target-group-arn "$(AWS_PROFILE=anhnv-prd aws elbv2 describe-target-groups --no-cli-pager --names svp-lab-net-svc \
+    --region ap-southeast-1 --query 'TargetGroups[0].TargetGroupArn' --output text)"
+  AWS_PROFILE=anhnv-stg aws ec2 describe-vpc-endpoints --no-cli-pager --filters Name=tag:Name,Values=svp-lab-net-svc-stg \
+    --region ap-southeast-1 --query 'VpcEndpoints[0].State' --output text
+  ```
+
+  Mong đợi target `healthy` (dịch vụ HTTP đã chạy) và endpoint `available` (đã được chấp nhận).
+
+Phép đo bắt buộc xong khi tám đường của bước 3 và bước 8 đều `verdict=PASS` ở dòng mới nhất của đường đó trong `measure.txt`
+(chạy lại một dòng `ra` thì dòng sau thay dòng trước). Lệnh dưới in đường nào chưa PASS và chỉ ghi mốc `measure-end` khi đủ tám:
 
 ```sh
-AWS_PROFILE=anhnv-prd aws elbv2 describe-target-health --no-cli-pager --region ap-southeast-1 \
-  --target-group-arn "$(AWS_PROFILE=anhnv-prd aws elbv2 describe-target-groups --no-cli-pager --names svp-lab-net-svc \
-  --region ap-southeast-1 --query 'TargetGroups[0].TargetGroupArn' --output text)"
-AWS_PROFILE=anhnv-stg aws ec2 describe-vpc-endpoints --no-cli-pager --filters Name=tag:Name,Values=svp-lab-net-svc-stg \
-  --region ap-southeast-1 --query 'VpcEndpoints[0].State' --output text
+routes="stg-to-prd prd-to-stg prd-to-shared stg-to-shared stg-to-internet prd-to-internet prd-to-stg-hybrid prd-to-site"
+pass=$(awk -v routes="$routes" '$2 ~ /^path=/ { last[substr($2, 6)] = $5 }
+  END { n = split(routes, r, " "); for (i = 1; i <= n; i++)
+    if (last[r[i]] == "verdict=PASS") ok++; else print "chưa PASS: " r[i] > "/dev/stderr"
+    print ok + 0 }' "${SVP_LAB_SESSION_DIR:?}/measure.txt")
+[ "$pass" -eq 8 ] && mark measure-end
 ```
 
-Mong đợi target `healthy` (dịch vụ HTTP đã chạy) và endpoint `available` (đã được chấp nhận).
-
-**11. Chuyển tunnel (tuỳ chọn).** Phiên thứ nhất ở host chạy `ping -c 180 <ip stg>`; phiên thứ hai ở router:
+**9. Chuyển tunnel (tuỳ chọn).** Chỉ bắt đầu khi chưa qua phút 225 từ `session-start` (mốc gỡ trừ 15 phút). Phiên thứ nhất ở
+host (`ssm host …`) chạy `ping -c 180 <ip stg>`; phiên thứ hai ở router (`ssm router …`):
 
 ```sh
 sudo ipsec auto --down tunnel1
 sudo ip route del 10.64.0.0/16 dev vti1
 ```
 
-Đợi `ping` xong, dán lại dòng thống kê của nó và kết quả bước 8 lúc đó (tunnel 1 `DOWN`). Số gói mất nhân 1 giây là thời
+Đợi `ping` xong, dán lại dòng thống kê của nó và kết quả bước 6 lúc đó (tunnel 1 `DOWN`). Số gói mất nhân 1 giây là thời
 gian gián đoạn; phía AWS chuyển sang tunnel 2 khi nó thấy tunnel 1 chết. Trả lại như cũ:
 
 ```sh
@@ -833,31 +986,62 @@ sudo ipsec auto --up tunnel1
 sudo ip route add 10.64.0.0/16 dev vti1 src 192.168.0.10 metric 100
 ```
 
-**12. Chi phí thật phần hybrid** (ngày sau buổi, như bước 6):
+Kết thúc buổi bằng mục [Dọn dẹp](#dọn-dẹp), cả plan `-destroy` lẫn quét sót.
+
+### Lỗi apply đã biết
+
+Khuôn chung (apply đỏ giữa chừng, import trên state local) ở [Khi apply lỗi giữa
+chừng](../docs/terraform-commands.md#khi-apply-lỗi-giữa-chừng). Phần đã tạo vẫn tính tiền theo giờ ở ba account, nên "sang gỡ"
+là [Dọn dẹp](#dọn-dẹp) ngay, không chờ mốc gỡ.
+
+| Lỗi | Nghĩa | Làm gì |
+| --- | --- | --- |
+| Plan: `Invalid value for variable` kèm `… must be the 12 digits of an AWS account id.` | Một biến `SVP_AWS_*_ACCOUNT_ID` chưa export trong terminal (Terraform nhận chuỗi rỗng) hay sai dạng | Export đúng biến như [Điều kiện trước](#điều-kiện-trước), plan lại |
+| `AWS account ID not allowed` | Biến account trỏ account khác cái profile hay role vào được | Kiểm biến bằng lệnh `sts` của [Điều kiện trước](#điều-kiện-trước), plan lại |
+| `ExpiredToken`, `Error when retrieving token from sso`, `The SSO session associated with this profile has expired` | Phiên SSO hết hạn; mọi provider và `anhnv-network` đi qua phiên của `anhnv-sso` | `aws sso login` như [Điều kiện trước](#điều-kiện-trước), chạy lại lệnh vừa đỏ |
+| `AccessDenied` khi `sts:AssumeRole` vào `OrganizationAccountAccessRole` | `anhnv-sso` không phải phiên quản trị của management, hay account id sai | Dừng, dán dòng lỗi |
+| Apply: `VcpuLimitExceeded` (`You have requested more vCPU capacity than your current vCPU limit`) | Quota vCPU của account đó chưa đủ (`svp-network` mới: 5 vCPU, bài cần 6) | Sang gỡ; xin quota như [Điều kiện trước](#điều-kiện-trước), mở buổi khác khi `APPROVED` |
+| Apply: `Unsupported` kèm `t4g.nano` `is not supported in your requested Availability Zone` | Zone của biến thiếu `t4g.nano` ở account đó (lệnh kiểm loại instance chưa chạy, hay API đổi) | Plan lại với `TF_VAR_availability_zone_id` như [Điều kiện trước](#điều-kiện-trước): `must be replaced` chỉ ở subnet, attachment, instance của VPC đã dựng là đúng, apply; dòng khác thì sang gỡ |
+| Apply `core`: `InvalidTransitGatewayID.NotFound`, `InvalidSubnetID.NotFound` hay Profile không thấy ở `module.stg_vpc`, `module.prd_vpc`, `module.probe_shared`, `module.dns_*` | Share RAM vừa tạo chưa tới account nhận | Chờ 1 phút, plan lại, apply phần còn lại |
+| `explicit deny in a service control policy` hay `in a resource control policy` | Rào của tổ chức chặn một hành động (region, dịch vụ; mục [Account `svp-network` và đường chính](#account-svp-network-và-đường-chính)) | Sang gỡ, dán đủ dòng lỗi: sửa ở `svp-infra` hay code của bài, buổi sau |
+| `already exists`, `already associated`, `ConflictException` ở tài nguyên `svp-lab-net*` | Lượt apply đỏ trước của chính buổi đã tạo nó mà state chưa ghi; hay sót từ buổi trước | Cùng buổi: import theo [Import tài nguyên đã có](../docs/terraform-commands.md#import-tài-nguyên-đã-có). Từ buổi trước: sang gỡ; sweep của bài liệt kê chỗ sót |
+| Plan lại sau apply (bước 2, 5): dòng đổi khác `ami` của instance | Lỗi code: thuộc tính AWS lưu theo dạng khác code viết | Không apply; dán plan, sửa bằng PR sau buổi; đo tiếp |
+| Plan `hybrid`: data source `no matching … found` | `core` chưa dựng xong, hay tên lệch mục [Tham chiếu](#tham-chiếu) | Dừng, dán dòng lỗi; không apply |
+| Bước 3, 8: `UnauthorizedOperation` hay `AccessDenied` với ARN của account khác | Trusted access của Reachability Analyzer chưa bật xong (bước 1) | Chờ vài phút, kiểm lại lệnh sau của bước 1, chạy lại dòng `ra` đó |
+| Bước 4, 7: `TargetNotConnected` | SSM Agent chưa đăng ký, hay egress hỏng | Chờ 5 phút; vẫn vậy thì theo **Khi mất phiên SSM** ở bước 4 |
+| Bước 6: tunnel `DOWN` sau 10 phút | Router chưa dựng xong tunnel, hay khoá PSK không đọc được | Theo bước 6 (log khởi động, `key_for`, thay router); quá mốc gỡ thì sang gỡ |
+| Dọn dẹp: `DependencyViolation` khi gỡ `core` | `hybrid` còn tài nguyên trong VPC của `core` (endpoint Resolver, interface endpoint, luật security group) | Gỡ `hybrid` (bước 1 của [Dọn dẹp](#dọn-dẹp)) rồi plan gỡ `core` lại |
+| Tới mốc gỡ | Buổi chạm trần giờ | Sang gỡ, số đo dở ghi như vậy |
+
+Import share RAM của Transit Gateway khi lỗi `already exists` ở `svp-lab-net-tgw` (id là ARN của share). Lệnh chỉ đọc in đúng
+ARN; không in gì thì không import, plan lại:
 
 ```sh
-AWS_PROFILE=anhnv-sso aws ce get-cost-and-usage --no-cli-pager --time-period Start=<ngày>,End=<ngày sau> \
-  --granularity DAILY \
-  --metrics UnblendedCost --group-by Type=DIMENSION,Key=LINKED_ACCOUNT Type=DIMENSION,Key=USAGE_TYPE \
-  --region us-east-1 \
-  --filter '{"Dimensions":{"Key":"USAGE_TYPE","Values":["APS1-VPN-Usage-Hours:ipsec.1","APS1-ResolverNetworkInterface",
-"APS1-LoadBalancerUsage","APS1-VpcEndpoint-Hours","APS1-PublicIPv4:InUseAddress","APS1-AWSSecretsManager-Secret"]}}'
+addr=module.tgw_share.aws_ram_resource_share.this
+id=$(AWS_PROFILE=anhnv-network aws ram get-resource-shares --no-cli-pager --region ap-southeast-1 \
+  --resource-owner SELF --name svp-lab-net-tgw \
+  --query 'resourceShares[?status==`ACTIVE`].resourceShareArn' --output text)
+echo "$id"
 ```
 
-Dán lại bảng; cộng với dòng `APS1-TransitGateway-Hours` của bước 6 (attachment VPN thêm một attachment-giờ mỗi giờ) rồi
-so với bảng hybrid của mục Chi phí.
+Loại khác thì đổi `addr` và `id` theo id import của tài liệu provider: `aws_vpc`, `aws_subnet`, `aws_ec2_transit_gateway`
+là id của chính nó (`vpc-…`, `subnet-…`, `tgw-…`, đọc bằng `aws ec2 describe-*` với tag `Name`); `ConflictException` ở
+`aws_ram_resource_association` hay `already associated` dùng id ghép ở trang provider của loại đó.
 
-Kết thúc buổi bằng mục [Dọn dẹp](#dọn-dẹp), cả plan `-destroy` lẫn quét sót.
+Rồi ghi `import.tf`, plan, apply theo [Import tài nguyên đã có](../docs/terraform-commands.md#import-tài-nguyên-đã-có)
+với root `multi-account-networking/core`, slug `multi-account-networking`.
 
 ## Dọn dẹp
 
-Theo thứ tự ngược lúc dựng, cùng các biến terminal và thư mục buổi. Gỡ theo khuôn của
-[`docs/terraform-commands.md`](../docs/terraform-commands.md#gỡ): plan `-destroy` ra file, đọc, rồi apply đúng file đó.
+Chạy đủ các bước trước khi kết thúc buổi, kể cả khi buổi dừng giữa chừng. Gỡ theo thứ tự ngược lúc dựng, cùng các biến terminal,
+thư mục buổi và hàm `mark`, theo khuôn của [`docs/terraform-commands.md`](../docs/terraform-commands.md#gỡ): plan `-destroy` ra
+file, đọc, rồi apply đúng file đó. Khuôn chung của quét sót ở [Quét sót cuối buổi][sc-sweep].
 
-**0. Gỡ `hybrid`** (khi buổi có phần hybrid; trước `core`, vì `hybrid` gắn rule vào Profile và luật vào security
-group của `core`):
+**1. Gỡ `hybrid`** (khi buổi có phần hybrid; trước `core`, vì `hybrid` gắn rule vào Profile và luật vào security
+group của `core`), từ mốc `destroy-start`:
 
 ```sh
+mark destroy-start
 AWS_PROFILE=anhnv-sso \
 TF_VAR_network_account_id="$SVP_AWS_NETWORK_ACCOUNT_ID" \
 TF_VAR_stg_account_id="$SVP_AWS_STG_ACCOUNT_ID" \
@@ -880,9 +1064,9 @@ AWS_PROFILE=anhnv-sso \
 
 Mong đợi `Destroy complete!` với N tài nguyên. Service-linked role `AWSServiceRoleForVPCS2SVPN` (VPN tạo khi dùng Secrets Manager
 [N29]) ở lại `svp-network`, không tính phí. `hybrid/terraform.tfstate.backup` giữ state trước khi gỡ, mọi thuộc tính dạng rõ (cấu
-hình customer gateway, ARN secret, địa chỉ): bước 4 xoá nó.
+hình customer gateway, ARN secret, địa chỉ): bước 5 xoá nó.
 
-**1. Gỡ `core`** (gỡ mọi share RAM, rồi tắt chia sẻ RAM trong org):
+**2. Gỡ `core`** (gỡ mọi share RAM, rồi tắt chia sẻ RAM trong org), tới mốc `destroy-end`:
 
 ```sh
 AWS_PROFILE=anhnv-sso \
@@ -903,13 +1087,13 @@ grep -E '^\s*# .* (will|must) be|^Plan:' "$SVP_LAB_SESSION_DIR/multi-account-net
 ```sh
 AWS_PROFILE=anhnv-sso \
   terraform -chdir=multi-account-networking/core apply -input=false multi-account-networking-core-destroy.tfplan \
-  && rm multi-account-networking/core/multi-account-networking-core-destroy.tfplan
+  && rm multi-account-networking/core/multi-account-networking-core-destroy.tfplan && mark destroy-end
 ```
 
 Mong đợi `Destroy complete!` với N tài nguyên. Service-linked role `AWSServiceRoleForResourceAccessManager` ở
 lại management; tài liệu RAM tả cách xoá nó khi muốn gỡ hẳn [N2].
 
-**2. Tắt trusted access của Reachability Analyzer** [N5], rồi kiểm cả hai công tắc đã tắt:
+**3. Tắt trusted access của Reachability Analyzer** [N5], rồi kiểm cả hai công tắc đã tắt:
 
 ```sh
 AWS_PROFILE=anhnv-sso aws organizations disable-aws-service-access --no-cli-pager \
@@ -918,103 +1102,49 @@ AWS_PROFILE=anhnv-sso aws organizations list-aws-service-access-for-organization
   --query 'EnabledServicePrincipals[].ServicePrincipal' --output text
 ```
 
-Output của lệnh sau không có `ram.amazonaws.com` lẫn `reachabilityanalyzer.networkinsights.amazonaws.com`; danh sách còn
-lại đúng như `aws_service_access_principals` của
-[`aws/org/organization.tf`](https://github.com/anhnvcoder/svp-infra/blob/main/aws/org/organization.tf).
+- **Mong đợi:** output của lệnh sau không có `ram.amazonaws.com` lẫn `reachabilityanalyzer.networkinsights.amazonaws.com`; danh
+  sách còn lại đúng như `aws_service_access_principals` của
+  [`aws/org/organization.tf`](https://github.com/anhnvcoder/svp-infra/blob/main/aws/org/organization.tf).
 
-**3. Quét sót** ở ba account của bài và management, hai region được phép. Theo tag:
-
-```sh
-for p in anhnv-network anhnv-stg anhnv-prd anhnv-sso; do for r in ap-southeast-1 us-east-1; do
-  echo "== $p $r"
-  AWS_PROFILE=$p aws resourcegroupstaggingapi get-resources --no-cli-pager \
-    --tag-filters Key=Lab,Values=multi-account-networking --region "$r" \
-    --query 'ResourceTagMappingList[].ResourceARN' --output text
-done; done
-```
-
-Theo tiền tố tên và loại tính tiền theo giờ (có thể sót tag):
+**4. Quét sót** ở bốn account, hai region được phép, chỉ đọc. Sweep của bài đọc theo tag `Lab=multi-account-networking` và theo
+tiền tố `svp-lab-net`, mọi loại tính tiền theo giờ của `svp-network` (account chỉ phục vụ bài), đường dẫn của Reachability
+Analyzer và hai công tắc của tổ chức; nó từ chối khi một profile đăng nhập account khác biến của nó. Rồi sweep của đường chính cho
+stg, prd, management: nó đọc mọi tài nguyên tag `Project=svp`, cả của bài. Khối chỉ ghi mốc `sweep-ok` khi mọi lượt exit 0:
 
 ```sh
-for p in anhnv-network anhnv-stg anhnv-prd; do
-  echo "== $p"
-  AWS_PROFILE=$p aws ec2 describe-transit-gateway-attachments --no-cli-pager \
-    --filters Name=tag:Name,Values='svp-lab-net*' \
-    Name=state,Values=pendingAcceptance,pending,available,modifying --region ap-southeast-1 \
-    --query 'TransitGatewayAttachments[].TransitGatewayAttachmentId' --output text
-  AWS_PROFILE=$p aws ec2 describe-instances --no-cli-pager --filters Name=tag:Name,Values='svp-lab-net-*' \
-    Name=instance-state-name,Values=pending,running,stopping,stopped --region ap-southeast-1 \
-    --query 'Reservations[].Instances[].InstanceId' --output text
-done
-AWS_PROFILE=anhnv-network aws ec2 describe-nat-gateways --no-cli-pager \
-  --filter Name=state,Values=pending,available,deleting \
-  --region ap-southeast-1 --query 'NatGateways[].NatGatewayId' --output text
-AWS_PROFILE=anhnv-network aws ec2 describe-addresses --no-cli-pager --region ap-southeast-1 \
-  --query 'Addresses[].AllocationId' --output text
-AWS_PROFILE=anhnv-network aws ec2 describe-transit-gateways --no-cli-pager \
-  --filters Name=state,Values=pending,available,modifying \
-  --region ap-southeast-1 --query 'TransitGateways[].TransitGatewayId' --output text
-AWS_PROFILE=anhnv-network aws route53profiles list-profiles --no-cli-pager --region ap-southeast-1 \
-  --query 'ProfileSummaries[].Name' --output text
-AWS_PROFILE=anhnv-network aws route53 list-hosted-zones --no-cli-pager --region us-east-1 --query 'HostedZones[].Name' \
-  --output text
-AWS_PROFILE=anhnv-network aws ram get-resource-shares --no-cli-pager --resource-owner SELF \
-  --resource-share-status ACTIVE --region ap-southeast-1 \
-  --query 'resourceShares[].name' --output text
-AWS_PROFILE=anhnv-sso aws ec2 describe-network-insights-paths --no-cli-pager \
-  --filters Name=tag:Lab,Values=multi-account-networking \
-  --region ap-southeast-1 --query 'NetworkInsightsPaths[].NetworkInsightsPathId' --output text
+multi-account-networking/scripts/sweep.sh \
+  && (cd ../infra && aws/scripts/sweep.sh stg && aws/scripts/sweep.sh prd && aws/scripts/sweep.sh mgmt) \
+  && mark sweep-ok
 ```
 
-Thêm cho phần hybrid (loại tính tiền theo giờ ở `svp-network`, `svp-prd`, `svp-stg`; secret của VPN do AWS tạo, tên bắt
-đầu bằng `s2svpn` [N29]):
+- **Mong đợi, dán lại:** dòng cuối của mỗi lượt: `sweep: nothing left`, rồi dòng `ok` của đường chính ba lần.
+- **Bẫy:** dòng `LEFT` thì xoá thứ đó bằng Terraform trước (chạy lại plan `-destroy` của root còn nó trong state), tay sau, rồi
+  chạy lại cả khối. Dòng `ERROR` là danh sách không đọc được (thường do phiên SSO hết hạn): chưa biết sạch hay không, đăng nhập
+  lại rồi chạy lại.
 
-```sh
-AWS_PROFILE=anhnv-network aws ec2 describe-vpn-connections --no-cli-pager \
-  --filters Name=state,Values=pending,available,deleting \
-  --region ap-southeast-1 --query 'VpnConnections[].VpnConnectionId' --output text
-AWS_PROFILE=anhnv-network aws ec2 describe-customer-gateways --no-cli-pager \
-  --filters Name=state,Values=pending,available \
-  --region ap-southeast-1 --query 'CustomerGateways[].CustomerGatewayId' --output text
-AWS_PROFILE=anhnv-network aws route53resolver list-resolver-endpoints --no-cli-pager --region ap-southeast-1 \
-  --query 'ResolverEndpoints[].Name' --output text
-AWS_PROFILE=anhnv-network aws route53resolver list-resolver-rules --no-cli-pager --region ap-southeast-1 \
-  --query 'ResolverRules[?RuleType==`FORWARD`].Name' --output text
-AWS_PROFILE=anhnv-network aws secretsmanager list-secrets --no-cli-pager --filters Key=name,Values=s2svpn \
-  --region ap-southeast-1 \
-  --query 'SecretList[].Name' --output text
-AWS_PROFILE=anhnv-prd aws ec2 describe-vpc-endpoint-service-configurations --no-cli-pager --region ap-southeast-1 \
-  --query 'ServiceConfigurations[].ServiceId' --output text
-AWS_PROFILE=anhnv-prd aws elbv2 describe-load-balancers --no-cli-pager --region ap-southeast-1 \
-  --query 'LoadBalancers[?starts_with(LoadBalancerName, `svp-lab-net`)].LoadBalancerName' --output text
-AWS_PROFILE=anhnv-stg aws ec2 describe-vpc-endpoints --no-cli-pager --filters Name=tag:Name,Values='svp-lab-net-*' \
-  --region ap-southeast-1 --query 'VpcEndpoints[].VpcEndpointId' --output text
-```
-
-Mong đợi mọi lệnh in rỗng (chỉ các dòng `==`). Còn gì thì dán lại; xoá bằng Terraform (chạy lại plan `-destroy` của root đó) trước, tay sau.
-
-**4. Xoá state local và file của buổi.** State của `core`, `hybrid` chỉ xoá khi nó rỗng: mất state mà tài nguyên còn thì
-Terraform không còn biết nó, chỉ còn cách xoá tay ([lý do](../docs/terraform-commands.md#khi-apply-lỗi-giữa-chừng)).
+**5. Xoá state local** của `core`, `hybrid` khi bước 4 ghi được `sweep-ok`. State chỉ xoá khi nó rỗng: mất state mà tài nguyên
+còn thì Terraform không còn biết nó, chỉ còn cách xoá tay ([lý do](../docs/terraform-commands.md#khi-apply-lỗi-giữa-chừng)).
 
 ```sh
 terraform -chdir=multi-account-networking/hybrid state list
 terraform -chdir=multi-account-networking/core state list
 ```
 
-- **Mong đợi:** hai lệnh không in gì. Còn dòng nào thì đừng xoá: chạy lại bước 0 hay 1 của root đó.
+- **Mong đợi:** hai lệnh không in gì. Còn dòng nào thì đừng xoá: chạy lại bước 1 hay 2 của root đó.
 
 ```sh
 rm -f multi-account-networking/hybrid/terraform.tfstate* multi-account-networking/core/terraform.tfstate*
 ```
 
-State của `account` giữ tới khi đóng account (mục dưới). Thư mục buổi giữ bản văn bản của plan, có account ID và id tài nguyên:
-xoá bằng `rm -rf "${SVP_LAB_SESSION_DIR:?}"` sau khi đã chép số đo theo mục [Sau buổi](#sau-buổi).
+State của `account` giữ tới khi đóng account (mục dưới). Thư mục buổi giữ tới bước cuối của [Sau buổi](#sau-buổi).
 
 ### Đóng account `svp-network`
 
-Chỉ khi bài không còn buổi nào, sau Dọn dẹp ở trên, ở terminal có thư mục buổi. Đóng account không đảo ngược: account
-đóng hiện `CLOSED` trong org tới 90 ngày, vẫn tính vào quota số account; trong 30 ngày liên tiếp chỉ đóng được 20% hay 250
-account thành viên, tối đa 1 000 [N23]. Kiểm account ngay trước lệnh ghi:
+Chỉ khi bài không còn buổi nào, sau Dọn dẹp ở trên. Đóng account không đảo ngược: account đóng hiện `CLOSED` trong tổ chức và
+nằm trong OU `Infrastructure` tới 90 ngày, vẫn tính vào quota số account; trong 30 ngày liên tiếp chỉ đóng được 20% hay 250
+account thành viên, tối đa 1 000 [N23]; cùng đường với Phần 2 của [runbook gỡ nền lâu dài][teardown-p2].
+Lệnh dưới ghi plan vào thư mục buổi: ở ngày đóng account và ở ngày gỡ OU (90 ngày sau), đặt một thư mục buổi mới như
+[Điều kiện trước](#điều-kiện-trước). Kiểm account ngay trước lệnh ghi:
 
 ```sh
 AWS_PROFILE=anhnv-sso aws sts get-caller-identity --no-cli-pager --query Account --output text --region ap-southeast-1
@@ -1029,13 +1159,14 @@ AWS_PROFILE=anhnv-sso aws organizations close-account --no-cli-pager --account-i
   && AWS_PROFILE=anhnv-sso terraform -chdir=multi-account-networking/account state rm aws_organizations_account.network
 ```
 
-Sau khi AWS gỡ hẳn account khỏi OU (lệnh dưới không in id nào), gỡ OU theo cùng khuôn:
+- **Bẫy:** `close-account` báo vượt hạn mức đóng trong 30 ngày: chạy lại ở đợt sau; state chưa đổi.
+
+Sau khi AWS gỡ hẳn account khỏi OU (tới 90 ngày; lệnh dưới không in id nào), gỡ OU theo cùng khuôn:
 
 ```sh
 AWS_PROFILE=anhnv-sso aws organizations list-accounts-for-parent --no-cli-pager --region us-east-1 \
   --query 'Accounts[].Id' --output text \
-  --parent-id "$(AWS_PROFILE=anhnv-sso terraform -chdir=multi-account-networking/account \
-    output -raw infrastructure_ou_id)"
+  --parent-id "$(terraform -chdir=multi-account-networking/account output -raw infrastructure_ou_id)"
 AWS_PROFILE=anhnv-sso \
 TF_VAR_management_account_id="$SVP_AWS_MGMT_ACCOUNT_ID" \
   terraform -chdir=multi-account-networking/account plan -destroy -input=false -out=multi-account-networking-account-destroy.tfplan
@@ -1067,20 +1198,55 @@ rm -f multi-account-networking/account/terraform.tfstate* multi-account-networki
 
 Kết luận của bài chỉ viết sau buổi, bằng số đo thật; không viết trước. Sau buổi:
 
-1. **Ghi số đo** từ thư mục buổi và các output đã dán:
-   - sáu dòng `reachability.sh` của bước 4 và hai dòng của bước 10: kết quả, `verdict`, số giây, mã giải thích;
-   - ping, `curl`, `getent`, `dig` của bước 5 và 9, so với mong đợi ở mục [Đo gì](#đo-gì);
-   - trạng thái hai tunnel (bước 8) và số giây ping mất khi chuyển tunnel (bước 11, nếu chạy);
-   - bảng Cost Explorer của bước 6 và 12, so với mục [Chi phí](#chi-phí);
-   - thời gian thật của dựng, đo, gỡ, để thay số ước tính ở bảng đầu trang.
-2. **Viết ADR mới** ở `svp-backend` (`docs/adr/`), nơi kết luận của bài nằm: mô hình hub so với mỗi env một VPC độc lập của
-   [ADR-0059](https://github.com/anhnvcoder/svp-backend/blob/main/docs/adr/0059-org-structure-guardrails.md) và
-   [ADR-0064](https://github.com/anhnvcoder/svp-backend/blob/main/docs/adr/0064-interface-endpoints.md), với số của buổi. README
-   này thêm mục kết luận trỏ ADR đó, cùng lúc.
-3. **Giữ repo sạch:** số đo vào ADR không mang account ID, IP công khai (EIP của NAT, của router) hay id tài nguyên; thay bằng
-   `000000000000`, `<ip>`. Rồi xoá thư mục buổi (bước 4 của Dọn dẹp).
-4. **Quyết account:** giữ `svp-network` cho buổi sau hay đóng nó, theo mục
-   [Account `svp-network` và đường chính](#account-svp-network-và-đường-chính).
+- **Số đo cần ghi**, từ thư mục buổi: dòng `reachability.sh` mới nhất của tám đường trong `measure.txt` (bước 3 và 8: kết quả,
+  `verdict`, số giây, mã giải thích); ping, `curl`, `getent`, `dig` trong các file `ssm-*.log` (bước 4 và 7), so với mong đợi
+  ở mục [Đo gì](#đo-gì); trạng thái hai tunnel (bước 6, trong `measure.txt`) và số giây ping mất khi chuyển tunnel (bước 9, nếu
+  chạy).
+- **Thời gian của buổi:** dán `timeline.tsv`; phút dựng `core` (`apply-start` → `core-applied`), `hybrid`
+  (`hybrid-apply-start` → `apply-end`), đo (`apply-end` → `measure-end`), gỡ (`destroy-start` → `destroy-end`) thay số ước tính
+  ở hàng `Thời gian` của bảng tóm tắt và tính lại trần giờ, mốc gỡ.
+- **Phí thật**, 24–48 giờ sau buổi, theo [Đo phí thật][sc-cost], chạy lệnh của trang đó cho từng account bài chạm:
+  `SVP_AWS_NETWORK_ACCOUNT_ID`, `SVP_AWS_STG_ACCOUNT_ID`, `SVP_AWS_PRD_ACCOUNT_ID` và `SVP_AWS_MGMT_ACCOUNT_ID` (phân tích
+  Reachability Analyzer tính ở management), terminal đã export `SVP_LAB_SESSION_DIR` đúng thư mục của buổi (ngày của buổi lấy
+  từ tên nó). Mỗi account trừ phí giữ mỗi ngày của nó: stg, prd, management theo dòng "Đo, tháng 11/2026" của chương 15 mà trang
+  kiểm buổi trỏ tới; `svp-network` không có ở đó, nên đọc phí của nó ở ngày UTC ngay trước buổi bằng cùng lệnh. Cộng bốn phần,
+  so với phí mỗi buổi của [Chi phí](#chi-phí); dòng GuardDuty tách riêng ([phí ẩn][sc-hidden]). Buổi trong 30 ngày đầu của
+  `svp-network` thì GuardDuty của account đó bằng 0 (dùng thử [N20]), thấp hơn buổi sau. Đơn vị tính theo usage type, để so
+  từng dòng của bảng [Chi phí](#chi-phí) và xem account nào trả phí attachment, dữ liệu (một request, 0,01 USD); `sed` đổi
+  account ID ở cột đầu thành tên account, nên output không mang account ID:
+
+  ```sh
+  d=$(basename "${SVP_LAB_SESSION_DIR:?}" | sed -E 's/.*-([0-9]{4})([0-9]{2})([0-9]{2})T[0-9]{6}Z$/\1-\2-\3/')
+  e=$(date -j -v+1d -f %Y-%m-%d "$d" +%Y-%m-%d)
+  AWS_PROFILE=anhnv-sso aws ce get-cost-and-usage --no-cli-pager --time-period "Start=$d,End=$e" --granularity DAILY \
+    --metrics UnblendedCost --group-by Type=DIMENSION,Key=LINKED_ACCOUNT Type=DIMENSION,Key=USAGE_TYPE \
+    --region us-east-1 \
+    --filter '{"Dimensions":{"Key":"USAGE_TYPE","Values":["APS1-TransitGateway-Hours","APS1-TransitGateway-Bytes",
+    "APS1-NatGateway-Hours","APS1-NatGateway-Bytes","APS1-DNS-ProfileBasePackage","APS1-Analysis-Runs",
+    "APS1-BoxUsage:t4g.nano","APS1-VPN-Usage-Hours:ipsec.1","APS1-ResolverNetworkInterface","APS1-LoadBalancerUsage",
+    "APS1-VpcEndpoint-Hours","APS1-PublicIPv4:InUseAddress","APS1-AWSSecretsManager-Secret"]}}' \
+    --query 'ResultsByTime[].Groups[].[Keys[0],Keys[1],Metrics.UnblendedCost.Amount]' --output text \
+    | sed -e "s/^${SVP_AWS_NETWORK_ACCOUNT_ID:?}/network/" -e "s/^${SVP_AWS_STG_ACCOUNT_ID:?}/stg/" \
+      -e "s/^${SVP_AWS_PRD_ACCOUNT_ID:?}/prd/" -e "s/^${SVP_AWS_MGMT_ACCOUNT_ID:?}/management/"
+  ```
+
+  - **Mong đợi:** mỗi dòng một account (`network`, `stg`, `prd`, `management`), một usage type và số USD của nó trong ngày;
+    usage type có ở nhiều account thì mỗi account một dòng, nên `APS1-TransitGateway-Hours`, `-Bytes` cho thấy account nào trả
+    attachment, dữ liệu. Dòng còn mở đầu bằng account ID là account ngoài bốn account của bài: không phải phí của bài, bỏ dòng
+    đó khi dán lại.
+- **ADR mới ở `svp-backend`** (`docs/adr/`) nhận kết luận: mô hình hub so với mỗi env một VPC độc lập của
+  [ADR-0059](https://github.com/anhnvcoder/svp-backend/blob/main/docs/adr/0059-org-structure-guardrails.md) và
+  [ADR-0064](https://github.com/anhnvcoder/svp-backend/blob/main/docs/adr/0064-interface-endpoints.md), với `measure.txt`,
+  các `ssm-*.log`, `timeline.tsv` và phí thật ở phụ lục số đo; README này thêm mục kết luận trỏ ADR đó, cùng lúc. Số đo vào
+  ADR không mang account ID, IP công khai (EIP của NAT, của router) hay id tài nguyên; thay bằng `000000000000`, `<ip>`.
+- **Quyết account:** giữ `svp-network` cho buổi sau hay đóng nó, theo mục
+  [Account `svp-network` và đường chính](#account-svp-network-và-đường-chính).
+- **Xoá thư mục buổi**, bước cuối cùng: chỉ khi `measure.txt`, các `ssm-*.log`, `timeline.tsv` và phí thật đã chép vào phụ lục
+  số đo của ADR (buổi trả tiền không đo lại được). Thư mục giữ bản văn bản của plan, có account ID và id tài nguyên.
+
+  ```sh
+  rm -rf "${SVP_LAB_SESSION_DIR:?}"
+  ```
 
 ## Ôn SAP-C03
 
@@ -1113,7 +1279,7 @@ dùng đúng cách này cho egress tập trung [N7].
 - C: chặn được, nhưng NACL không giữ trạng thái: mỗi env mới thêm luật hai chiều ở VPC egress, xa chỗ định tuyến.
 - D: peering không bắc cầu và không cho đi qua NAT Gateway của VPC bên kia [N10]: env mất lối ra chung.
 
-**Trong lab:** bước 4, `stg-to-prd`, `prd-to-stg` ra `found=unreachable` với mã giải thích; bảng route ở mục
+**Trong lab:** bước 3, `stg-to-prd`, `prd-to-stg` ra `found=unreachable` với mã giải thích; bảng route ở mục
 [Transit Gateway và route table](#transit-gateway-và-route-table).
 
 ### 2. Lối ra Internet chung có rẻ hơn không (task 3.2)
@@ -1136,7 +1302,7 @@ $0,02 [P1], và một AZ hỏng thì mọi VPC mất Internet; whitepaper khuyê
 - C: egress-only internet gateway chỉ cho IPv6 đi ra; VPC chỉ có IPv4 không dùng được.
 - D: mỗi IPv4 công khai $0,005 mỗi giờ [P1], và mọi instance lộ ra Internet.
 
-**Trong lab:** bước 5, `curl checkip` ở probe-stg, probe-shared, probe-prd in cùng `nat_public_ip`; phí ở mục
+**Trong lab:** bước 4, `curl checkip` ở probe-stg, probe-shared, probe-prd in cùng `nat_public_ip`; phí ở mục
 [Chi phí](#chi-phí).
 
 ### 3. DNS hai chiều với on-prem cho nhiều account (task 1.3)
@@ -1159,7 +1325,7 @@ qua RAM [N39]; Route 53 Profile cũng mang rule tới các VPC [N11].
 - B: mỗi endpoint tối thiểu hai địa chỉ [N31], mỗi ENI $0,125 mỗi giờ [P3]: phí nhân theo số VPC, rule rải khắp nơi.
 - D: lộ tên nội bộ ra DNS công khai, và AWS vẫn không phân giải được zone on-prem.
 
-**Trong lab:** bước 9, `dig` từ host in địa chỉ của probe-shared; `getent hosts router.onprem.svp.example` ở probe-stg, probe-prd
+**Trong lab:** bước 7, `dig` từ host in địa chỉ của probe-shared; `getent hosts router.onprem.svp.example` ở probe-stg, probe-prd
 in `192.168.0.10`.
 
 ### 4. Gọi một dịch vụ giữa hai env đã tách (task 1.4)
@@ -1182,7 +1348,8 @@ hai VPC có thể trùng dải địa chỉ sau này. Chỉ đúng endpoint mà 
 - B: peering cũng là route IP và không nhận hai VPC trùng dải [N10].
 - C: gói đi qua Internet, dịch vụ lộ ra ngoài.
 
-**Trong lab:** bước 10, `curl` tới `service_dns_name` in `svp-lab-net-svc` trong khi `prd-to-stg` vẫn `found=unreachable`.
+**Trong lab:** bước 8, `curl` tới `service_dns_name` in `svp-lab-net-svc` trong khi `prd-to-stg-hybrid` vẫn
+`found=unreachable`.
 
 ### 5. Chia sẻ hub mạng cho các account của tổ chức (task 2.3)
 
@@ -1204,7 +1371,7 @@ tổ chức [N4].
 - C: mỗi account thêm một Transit Gateway, một peering và route ở hai đầu: thêm phí giờ, trái mô hình hub.
 - D: bỏ ranh giới account giữa các env, trái mô hình mỗi env một account.
 
-**Trong lab:** bước 3 tạo share `svp-lab-net-tgw`, `svp-lab-net-subnet`, `svp-lab-net-dns`; bước 5, `describe-subnets` từ stg
+**Trong lab:** bước 2 tạo share `svp-lab-net-tgw`, `svp-lab-net-subnet`, `svp-lab-net-dns`; bước 4, `describe-subnets` từ stg
 in `OwnerId` là id của `svp-network`.
 
 ## Kiểm offline
@@ -1214,14 +1381,15 @@ Từ gốc repo, không chạm AWS:
 ```sh
 make tf-check DIRS=multi-account-networking
 make shellcheck DIRS=multi-account-networking
-bash multi-account-networking/scripts/reachability-test.sh
+make script-test DIRS=multi-account-networking
+make aws-cmd-check DIRS=multi-account-networking
 make docs-check DOCS='multi-account-networking/**/*.md'
 make diagrams-check NAMES=multi-account-networking
 ```
 
-`make tf-check` gồm cả root `hybrid/` và module của nó; script khởi động của router là template
-(`modules/onprem-site/templates/router.sh.tftpl`), `make shellcheck` không quét, test của module `onprem-site` kiểm các
-dòng chính của bản render.
+`make script-test` chạy `reachability-test.sh` và `sweep-test.sh` với `aws` giả. `make tf-check` gồm cả root `hybrid/`
+và module của nó; script khởi động của router là template (`modules/onprem-site/templates/router.sh.tftpl`), `make shellcheck`
+không quét, test của module `onprem-site` kiểm các dòng chính của bản render.
 
 ## Tham chiếu
 
@@ -1235,6 +1403,7 @@ dòng chính của bản render.
 - [`modules/dns-hub/`](modules/dns-hub/): hai private hosted zone, bản ghi, authorization, Route 53 Profile.
 - [`modules/dns-spoke/`](modules/dns-spoke/): association của Profile và zone ở account spoke.
 - [`scripts/reachability.sh`](scripts/reachability.sh): một đường Reachability Analyzer, kèm `reachability-test.sh`.
+- [`scripts/sweep.sh`](scripts/sweep.sh): quét sót chỉ đọc ở bốn account cuối buổi, kèm `sweep-test.sh`.
 - [`docs/inventory.md`](docs/inventory.md): số tài nguyên mỗi root tạo trên account trống, sinh bằng `make inventory`.
 - [`../docs/diagrams/multi-account-networking/`](../docs/diagrams/multi-account-networking/): nguồn D2 của ba sơ đồ ở mục
   Thiết kế, sinh SVG bằng `make diagrams`.
@@ -1275,7 +1444,8 @@ Tên và tag cho root khác tra cứu bằng data source (region `ap-southeast-1
 
 ## Nguồn
 
-Đọc 2026-11-17; [N24], [N10] và trang thuật ngữ của [N2] đọc 2026-11-22.
+Đọc 2026-11-17; [N24], [N10] và trang thuật ngữ của [N2] đọc 2026-11-22; [N23] (trang Account Management), [N43]–[N47] đọc
+2026-12-02.
 
 - [N1] AWS SRA, Infrastructure OU – Network account:
   <https://docs.aws.amazon.com/prescriptive-guidance/latest/security-reference-architecture/network.html>
@@ -1369,6 +1539,16 @@ Tên và tag cho root khác tra cứu bằng data source (region `ap-southeast-1
 - [N41] Whitepaper multi-VPC, mục Amazon VPC Lattice:
   <https://docs.aws.amazon.com/whitepapers/latest/building-scalable-secure-multi-vpc-network-infrastructure/vpc-lattice.html>
 - [N42] Quota của PrivateLink: <https://docs.aws.amazon.com/vpc/latest/privatelink/vpc-limits-endpoints.html>
+- [N43] Quota instance của EC2 (`Running On-Demand Standard (A, C, D, H, I, M, R, T, Z) instances` mặc định 5 vCPU):
+  <https://docs.aws.amazon.com/ec2/latest/instancetypes/ec2-instance-quotas.html>
+- [N44] Quota của Amazon VPC (`VPCs per Region` 5, `Elastic IP addresses per Region` 5):
+  <https://docs.aws.amazon.com/vpc/latest/userguide/amazon-vpc-limits.html>
+- [N45] Quota của Transit Gateway (`Transit gateways per account` 5):
+  <https://docs.aws.amazon.com/vpc/latest/tgw/transit-gateway-quotas.html>
+- [N46] Quota của Site-to-Site VPN (customer gateway, VPN connection mỗi region 50):
+  <https://docs.aws.amazon.com/vpn/latest/s2svpn/vpn-limits.html>
+- [N47] Root access tập trung ("New accounts you create in AWS Organizations have no root user credentials by default"):
+  <https://docs.aws.amazon.com/IAM/latest/UserGuide/id_root-enable-root-access.html>
 - [P1] AWS Price List `AmazonVPC`, `ap-southeast-1` (phát hành 2026-11-05):
   <https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonVPC/current/ap-southeast-1/index.json>
 - [P2] AWS Price List `AmazonEC2`, `ap-southeast-1` (phát hành 2026-11-14; NAT Gateway, `t4g.nano`, gp3):
@@ -1390,3 +1570,13 @@ Tên và tag cho root khác tra cứu bằng data source (region `ap-southeast-1
   <https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AWSELB/current/ap-southeast-1/index.json>
 - [P9] AWS Price List `AWSSecretsManager`, `ap-southeast-1` (phát hành 2026-11-11; `APS1-AWSSecretsManager-Secret`):
   <https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AWSSecretsManager/current/ap-southeast-1/index.json>
+
+[sc-state]: ../docs/session-checks.md#trạng-thái-account-trước-buổi
+[sc-types]: ../docs/session-checks.md#kiểm-loại-instance-và-version
+[sc-plugin]: ../docs/session-checks.md#plugin-session-manager
+[sc-mark]: ../docs/session-checks.md#mốc-thời-gian-của-buổi
+[sc-cap]: ../docs/session-checks.md#trần-giờ-và-mốc-gỡ
+[sc-sweep]: ../docs/session-checks.md#quét-sót-cuối-buổi
+[sc-cost]: ../docs/session-checks.md#đo-phí-thật
+[sc-hidden]: ../docs/session-checks.md#phí-ẩn-của-nền-tổ-chức
+[teardown-p2]: https://github.com/anhnvcoder/svp-infra/blob/main/docs/runbooks/lab-teardown.md#phần-2-đóng-năm-account-thành-viên

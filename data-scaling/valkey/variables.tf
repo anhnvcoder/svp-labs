@@ -29,3 +29,15 @@ variable "password_version" {
     error_message = "password_version must be a whole number of at least 1."
   }
 }
+
+variable "node_type" {
+  description = "Node type of every node of both groups. Change it only when cache.t4g.micro is refused in the Region (the API lists no node types): cache.t4g.small."
+  type        = string
+  default     = "cache.t4g.micro"
+}
+
+variable "engine_version" {
+  description = "Valkey version <major>.<minor> of both groups. Change it only when the API of the Region does not list 9.1 (checked in the README before the session): another version it lists, 8.0 or later."
+  type        = string
+  default     = "9.1"
+}
