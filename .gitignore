@@ -32,3 +32,6 @@ serverless-variant/build/
 
 .env*
 .DS_Store
+
+# Import blocks of a half-applied session hold real ARNs (account ID); never commit them
+**/import.tf

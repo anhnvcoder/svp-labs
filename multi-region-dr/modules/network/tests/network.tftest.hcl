@@ -1,5 +1,6 @@
 # Validation rules of the variables, then the layout the lab relies on: the bastion subnet routes to the internet
-# gateway, the two database subnets sit in two zones behind a table without any route. The AWS provider is a mock.
+# gateway, the two database subnets sit in two zones behind a table without any route, and the bastion subnet moves to
+# another available zone when asked. The AWS provider is a mock.
 
 mock_provider "aws" {
   mock_data "aws_availability_zones" {
@@ -33,6 +34,11 @@ run "layout" {
   }
 
   assert {
+    condition     = aws_subnet.public.availability_zone == "ap-southeast-1a"
+    error_message = "Without public_zone, the bastion subnet sits in the first available zone by name."
+  }
+
+  assert {
     condition     = length(aws_route_table.db.route) == 0
     error_message = "The database route table holds no route besides the local one."
   }
@@ -41,6 +47,44 @@ run "layout" {
     condition     = one([for r in aws_route_table.public.route : r.cidr_block]) == "0.0.0.0/0"
     error_message = "The bastion subnet routes everything else to the internet gateway."
   }
+}
+
+run "public_zone_given" {
+  command = plan
+
+  variables {
+    public_zone = "ap-southeast-1c"
+  }
+
+  assert {
+    condition     = aws_subnet.public.availability_zone == "ap-southeast-1c"
+    error_message = "The bastion subnet sits in the zone given, for a Region whose first zone lacks the instance type."
+  }
+
+  assert {
+    condition     = [for s in aws_subnet.db : s.availability_zone] == ["ap-southeast-1a", "ap-southeast-1b"]
+    error_message = "Moving the bastion subnet leaves the database subnets where they are."
+  }
+}
+
+run "public_zone_of_another_region" {
+  command = plan
+
+  variables {
+    public_zone = "us-east-1b"
+  }
+
+  expect_failures = [aws_subnet.public]
+}
+
+run "public_zone_not_a_zone" {
+  command = plan
+
+  variables {
+    public_zone = "us-east-1"
+  }
+
+  expect_failures = [var.public_zone]
 }
 
 run "name_outside_the_lab" {

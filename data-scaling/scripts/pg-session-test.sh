@@ -196,7 +196,7 @@ expect "start does not wait for the command" bash -c '! grep -q "get-command-inv
 expect "start gives the command an hour, longer than any probe pg.sh accepts" grep -q '(timeout 3600)$' <(sent)
 reset
 printf 'InProgress\n' >"$state/statuses"
-session result "$cid"
+expect "result of a running command fails, so a step chained on it waits" refused result "$cid"
 expect "result of a running command says so and returns" grep -q "command $cid still running" "$work/out"
 expect "result reads once" bash -c '[ "$(grep -c get-command-invocation "$1")" = 1 ]' _ "$log"
 reset

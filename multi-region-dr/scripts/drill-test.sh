@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Self-test of drill.sh with fake aws, date and sleep first on PATH: no network, no account. Covers RTO and RPO of both
-# paths, the checks made before T0, a failover not done by the deadline, a missing primary heartbeat, a wrong account,
-# CRR timing, the start of the writers and the purge of replicated backups.
+# paths, the checks made before T0, the class of the restore, a failover not done by the deadline, a missing primary
+# heartbeat, a wrong account, CRR timing, the start of the writers and the purge of replicated backups.
 
 # The fake aws refuses a call without --profile anhnv-stg or with a Region the organization denies; the fake clock
 # moves 10 s per reading, so every wait reaches its deadline.
@@ -147,10 +147,11 @@ answer rds_promote-read-replica ''
 answer route53_list-hosted-zones-by-name /hostedzone/Z0123456789ABC
 answer route53_change-resource-record-sets ''
 
-# set_failover REPLICA_REPORTS PITR_REPORTS: the database answers of the drill, '|' between the lines of one answer.
+# set_failover REPLICA_REPORTS PITR_REPORTS [CLASS]: the database answers of the drill, '|' between the lines of one
+# answer; the first answer about the replica is its class, read before T0.
 set_failover() {
   reset
-  answer rds_describe-db-instances_svp-lab-dr-replica "available\tsvp-lab-dr-primary\t$replica" \
+  answer rds_describe-db-instances_svp-lab-dr-replica "${3:-db.t4g.micro}" "available\tsvp-lab-dr-primary\t$replica" \
     "modifying\tsvp-lab-dr-primary\t$replica" "available\tNone\t$replica"
   answer rds_describe-db-instances_svp-lab-dr-pitr FAIL "creating\tNone\tNone" "available\tNone\t$pitr"
   IFS=, read -r -a r <<<"$1"
@@ -181,14 +182,23 @@ expect "the replicated backup is checked before the primary is cut off" order 'd
   'revoke-security-group-ingress'
 expect "the primary is cut off in its own Region" grep -q -- '--region ap-southeast-1 ec2 revoke-security-group-ingress' "$log"
 expect "the restore uses the replicated backup at its latest restorable time, in the DR subnets" \
-  grep -q -- '--region us-east-1 rds restore-db-instance-to-point-in-time --source-db-instance-automated-backups-arn arn:aws:rds:us-east-1:000000000000:auto-backup:ab-0123 --target-db-instance-identifier svp-lab-dr-pitr --use-latest-restorable-time .*--db-subnet-group-name svp-lab-dr-replica --vpc-security-group-ids sg-0bbbbbbbbbbbbbbb2' "$log"
+  grep -q -- '--region us-east-1 rds restore-db-instance-to-point-in-time --source-db-instance-automated-backups-arn arn:aws:rds:us-east-1:000000000000:auto-backup:ab-0123 --target-db-instance-identifier svp-lab-dr-pitr --use-latest-restorable-time --db-instance-class db.t4g.micro .*--db-subnet-group-name svp-lab-dr-replica --vpc-security-group-ids sg-0bbbbbbbbbbbbbbb2' "$log"
 expect "the promotion turns backups on" grep -q -- 'promote-read-replica --db-instance-identifier svp-lab-dr-replica --backup-retention-period 1' "$log"
 expect "the switch is the FailoverRequested metric of the DR Region" \
   grep -q -- '--region us-east-1 cloudwatch put-metric-data --namespace svp-lab-dr --metric-name FailoverRequested --value 1' "$log"
-expect "the switch waits for the promotion" order "describe-db-instances --db-instance-identifier svp-lab-dr-replica" 'put-metric-data'
+# One read of the class before T0, then the polls until the replica stands alone: available, modifying, standalone.
+expect "the switch waits for the promotion" [ "$(sed -n '1,/put-metric-data/p' "$log" |
+  grep -c 'describe-db-instances --db-instance-identifier svp-lab-dr-replica')" = 4 ]
 expect "the secondary record moves to the restored instance after the pilot light measure" \
   grep -q "route53 change-resource-record-sets --hosted-zone-id /hostedzone/Z0123456789ABC .*\"SetIdentifier\":\"secondary\".*\"Value\":\"$pitr\"" "$log"
 expect "reports run on the DR bastion" [ "$(grep -c 'ssm send-command --instance-ids i-0bbbbbbbbbbbbbbb2' "$log")" = 3 ]
+
+# --- failover: the restore takes the replica's class ------------------------------------------------------------------
+set_failover 'primary_last=1800000001|dr_first=1800000300' 'primary_last=1799999700|dr_first=1800000900' db.t4g.small
+drill failover
+expect "a replica of another class: failover ends 0" [ "$rc" = 0 ]
+expect "and the restore uses that class" \
+  grep -q -- 'restore-db-instance-to-point-in-time .*--db-instance-class db.t4g.small ' "$log"
 
 # --- failover: no dr row by the deadline ------------------------------------------------------------------------------
 set_failover 'primary_last=1800000001|dr_first=' 'primary_last=1799999700|dr_first='
@@ -227,6 +237,12 @@ expect "a primary already cut off: fails and names the way to reopen it" \
   bash -c '[ "$1" = 1 ] && grep -q "already cut off? Failback step 1 of the README reopens it" "$2"' _ "$rc" "$work/err"
 expect "a primary already cut off: nothing changed" nothing_changed
 answer ec2_describe-security-group-rules 'sgr-0123456789abcdef0\tsg-0ccccccccccccccc3'
+set_failover 'primary_last=1800000001|dr_first=1800000300' 'primary_last=1799999700|dr_first=1800000900'
+answer rds_describe-db-instances_svp-lab-dr-replica FAIL
+drill failover
+expect "no replica: fails and says so" \
+  bash -c '[ "$1" = 1 ] && grep -q "no instance svp-lab-dr-replica in us-east-1" "$2"' _ "$rc" "$work/err"
+expect "no replica: nothing changed" nothing_changed
 
 # --- account ----------------------------------------------------------------------------------------------------------
 reset

@@ -172,7 +172,7 @@ cmd_crr() {
 }
 
 cmd_failover() {
-  local t0 deadline sg rule client lag query backup lrt dr_sg replica_host pitr_host zone_id change
+  local t0 deadline sg rule client lag query backup lrt dr_sg class replica_host pitr_host zone_id change
   check_account
   dr_bastion=$(bastion "$dr_region" dr)
   sg=$(aws_ "$primary_region" ec2 describe-security-groups --filters "Name=group-name,Values=$lab-primary-db" \
@@ -185,6 +185,10 @@ cmd_failover() {
     fail "no inbound rule on $lab-primary-db ($sg): already cut off? Failback step 1 of the README reopens it"
   dr_sg=$(aws_ "$dr_region" ec2 describe-security-groups --filters "Name=group-name,Values=$lab-replica-db" \
     --query 'SecurityGroups[0].GroupId' --output text)
+  # The restore takes the replica's class, the one variable db_instance_class gave the primary and the replica.
+  class=$(aws_ "$dr_region" rds describe-db-instances --db-instance-identifier "$lab-replica" --output text \
+    --query 'DBInstances[0].DBInstanceClass') || class=
+  [[ $class =~ ^db\.[a-z0-9]+\.[a-z0-9]+$ ]] || fail "no instance $lab-replica in $dr_region (terraform apply first)"
   # Checked before T0: a backup that cannot be restored stops the drill while the primary is still reachable.
   query="DBInstanceAutomatedBackups[?DBInstanceIdentifier=='$lab-primary']"
   query+=" | [0].[DBInstanceAutomatedBackupsArn,RestoreWindow.LatestTime]"
@@ -205,7 +209,7 @@ cmd_failover() {
   echo "ReplicaLag over the 5 min before T0: max $lag s (what a real loss of the Region could lose)"
 
   aws_ "$dr_region" rds restore-db-instance-to-point-in-time --source-db-instance-automated-backups-arn "$backup" \
-    --target-db-instance-identifier "$lab-pitr" --use-latest-restorable-time --db-instance-class db.t4g.micro \
+    --target-db-instance-identifier "$lab-pitr" --use-latest-restorable-time --db-instance-class "$class" \
     --db-subnet-group-name "$lab-replica" --vpc-security-group-ids "$dr_sg" --no-publicly-accessible --no-multi-az \
     --backup-retention-period 0 --tags Key=Project,Value=svp Key=Lab,Value=multi-region-dr >/dev/null
   echo "backup and restore: $lab-pitr restoring from $backup"

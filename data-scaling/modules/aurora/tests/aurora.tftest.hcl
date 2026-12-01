@@ -144,6 +144,27 @@ run "client_not_a_group" {
   expect_failures = [var.client_security_group_ids]
 }
 
+# The values the README names when the API of the Region refuses the defaults: both pass validation and reach the
+# instances and the version lookup.
+run "fallback_class_and_major" {
+  command = plan
+
+  variables {
+    instance_class       = "db.t4g.large"
+    engine_major_version = "16"
+  }
+
+  assert {
+    condition     = data.aws_rds_engine_version.this.version == "16" && data.aws_rds_engine_version.this.latest
+    error_message = "The cluster asks for the newest minor of the major given."
+  }
+
+  assert {
+    condition     = aws_rds_cluster_instance.writer.instance_class == "db.t4g.large" && aws_rds_cluster_instance.reader.instance_class == "db.t4g.large"
+    error_message = "Both instances take the class given."
+  }
+}
+
 run "instance_class_too_small" {
   command = plan
 

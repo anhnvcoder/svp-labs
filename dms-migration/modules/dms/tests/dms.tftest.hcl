@@ -131,6 +131,27 @@ run "task" {
   }
 }
 
+# Plan after apply: AWS returns every task setting, CloudWatchLogGroup and CloudWatchLogStream included, and the
+# provider compares only the keys written here, so each key must be one AWS returns.
+run "forms_aws_keeps" {
+  command = plan
+
+  assert {
+    condition     = keys(jsondecode(aws_dms_replication_task.this.replication_task_settings)) == ["FullLoadSettings", "Logging", "ValidationSettings"]
+    error_message = "The task settings write only the three groups the lab sets."
+  }
+
+  assert {
+    condition     = keys(jsondecode(aws_dms_replication_task.this.replication_task_settings).Logging) == ["EnableLogging", "LogComponents"] && keys(jsondecode(aws_dms_replication_task.this.replication_task_settings).FullLoadSettings) == ["TargetTablePrepMode"] && keys(jsondecode(aws_dms_replication_task.this.replication_task_settings).ValidationSettings) == ["EnableValidation"]
+    error_message = "Each group writes only the keys the lab sets; the log group and stream are AWS's to fill."
+  }
+
+  assert {
+    condition     = alltrue([for c in jsondecode(aws_dms_replication_task.this.replication_task_settings).Logging.LogComponents : keys(c) == ["Id", "Severity"] && c.Severity == "LOGGER_SEVERITY_DEFAULT"])
+    error_message = "Each log component holds only Id and Severity, at the default severity."
+  }
+}
+
 run "existing_vpc_role" {
   command = plan
 

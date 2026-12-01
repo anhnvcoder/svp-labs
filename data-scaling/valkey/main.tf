@@ -27,6 +27,8 @@ module "valkey" {
   vpc_id                   = module.network.vpc_id
   subnet_ids               = module.network.data_subnet_ids
   client_security_group_id = module.loader.security_group_id
+  node_type                = var.node_type
+  engine_version           = var.engine_version
   shards                   = var.shards
   password                 = ephemeral.aws_secretsmanager_random_password.app.random_password
   user_password            = jsondecode(ephemeral.aws_secretsmanager_secret_version.app.secret_string).password

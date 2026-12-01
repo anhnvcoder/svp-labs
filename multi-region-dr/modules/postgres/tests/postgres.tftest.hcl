@@ -1,6 +1,6 @@
 # Validation rules of the variables, then the two shapes of the module: the primary (engine, user, write-only password,
-# backups) and the cross-Region replica (source by ARN, key of its Region, no user, plus the replicated backups). The
-# AWS provider is a mock; plans only.
+# backups) and the cross-Region replica (source by ARN, key of its Region, no user, a longer create timeout, plus the
+# replicated backups). The AWS provider is a mock; plans only.
 
 mock_provider "aws" {}
 
@@ -72,6 +72,11 @@ run "replica" {
   assert {
     condition     = aws_db_instance.this.backup_retention_period == 0
     error_message = "The replica starts without backups; the promotion sets them."
+  }
+
+  assert {
+    condition     = aws_db_instance.this.timeouts.create == "90m"
+    error_message = "A cross-Region replica gets 90 minutes to become available, beyond the provider's 40-minute default."
   }
 
   assert {

@@ -4,7 +4,8 @@ Trang này giải thích bốn lựa chọn của tầng dữ liệu trên AWS m
 Database, DynamoDB global tables cùng DAX, Aurora Serverless v2 so với instance provisioned, Aurora I/O-Optimized so với
 Aurora Standard. Mỗi lựa chọn có: bài toán nó giải, cách nó chạy theo tài liệu AWS, trạng thái ngành, đơn giá ở
 `ap-southeast-1`, và chỗ nó khớp với svp. Bài lab đo những phần dựng được trong một buổi: Aurora và RDS for
-PostgreSQL trong một region, RDS Proxy, ElastiCache for Valkey cluster mode, partition PostgreSQL.
+PostgreSQL trong một region, RDS Proxy, ElastiCache for Valkey cluster mode, partition PostgreSQL; thiết kế, cách chạy
+buổi và số đo của chúng ở [README của bài](../README.md).
 
 ## Bối cảnh của svp
 

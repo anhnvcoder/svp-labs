@@ -3,7 +3,7 @@
 Trang này giải thích hai dịch vụ mạng mà bài `multi-account-networking` không dựng: AWS Direct Connect (đường riêng từ
 trung tâm dữ liệu tới AWS) và AWS Cloud WAN (mạng toàn cầu quản bằng policy), so chúng với Transit Gateway và
 Site-to-Site VPN của bài, rồi áp vào svp. Giá ở region `ap-southeast-1`, USD, on-demand; nguồn và ngày đọc ở mục
-[Nguồn](#nguồn).
+[Nguồn](#nguồn). Phần bài dựng và đo, cùng tờ chạy của buổi, ở [README của bài](../README.md).
 
 ## Direct Connect
 

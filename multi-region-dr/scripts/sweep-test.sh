@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Self-test of sweep.sh with a fake aws first on PATH: no network, no account. Covers a clean account, a leftover, a
-# list that cannot be read (an expired session), a missing account variable and a wrong account.
+# Self-test of sweep.sh with a fake aws first on PATH: no network, no account. Covers a clean account, a leftover, the
+# zone, health check and alarm of the failover, a list that cannot be read (an expired session), a missing account
+# variable and a wrong account.
 # Usage: bash scripts/sweep-test.sh
 # shellcheck disable=SC2016 # bash -c '...' expands its own arguments, not this shell
 set -euo pipefail
@@ -74,6 +75,20 @@ expect "a leftover ends 1" [ "$rc" = 1 ]
 expect "and is listed under its title" bash -c 'grep -A 1 "^LEFT  us-east-1: DB instances$" "$1" | grep -qx svp-lab-dr-pitr' \
   _ "$work/out"
 expect "and nothing is said to be clean" bash -c '! grep -q "nothing left" "$1"' _ "$work/out"
+
+# --- the failover switch and the private zone left behind ------------------------------------------------------------
+# The drill points records outside Terraform; a destroy that stopped before the zone leaves the zone, its health check
+# and the switch alarm in us-east-1.
+reset
+printf '/hostedzone/Z0123456789ABC\n' >"$answers/route53_list-hosted-zones-by-name"
+printf '00000000-0000-0000-0000-000000000000\n' >"$answers/route53_list-health-checks"
+printf 'svp-lab-dr-failover\n' >"$answers/us-east-1_cloudwatch_describe-alarms"
+sweep
+expect "a zone, health check and alarm left end 1" [ "$rc" = 1 ]
+expect "each under its title" bash -c 'grep -A 1 "^LEFT  Route 53 private zone$" "$1" | grep -q Z0123456789ABC &&
+  grep -A 1 "^LEFT  Route 53 health checks on the switch alarm$" "$1" | grep -q 00000000-0000 &&
+  grep -A 1 "^LEFT  us-east-1: CloudWatch alarms$" "$1" | grep -qx svp-lab-dr-failover' _ "$work/out"
+expect "the alarm of the other Region reads none" grep -q '^none  ap-southeast-1: CloudWatch alarms$' "$work/out"
 
 # --- a list that cannot be read ---------------------------------------------------------------------------------------
 reset

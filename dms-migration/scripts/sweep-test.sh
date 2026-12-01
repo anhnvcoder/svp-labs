@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Self-test of sweep.sh with a fake aws first on PATH: no network, no account. Covers a clean account, a leftover, a
-# list that cannot be read (an expired session), a missing account variable and a wrong account.
+# list that cannot be read (an expired session), the account-wide DMS roles, a missing account variable and a wrong
+# account.
 # Usage: bash scripts/sweep-test.sh
 # shellcheck disable=SC2016 # bash -c '...' expands its own arguments, not this shell
 set -euo pipefail
@@ -17,14 +18,19 @@ unset SVP_AWS_STG_ACCOUNT_ID AWS_PAGER AWS_PROFILE AWS_REGION AWS_DEFAULT_REGION
   AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
 export FAKE_LOG=$log FAKE_DIR=$work
 
-# The fake aws answers $answers/<service>_<command>, else lists nothing; an answer that reads FAIL exits 255 as the CLI
-# does when the session has expired.
+# The fake aws answers $answers/<service>_<command>@<word> when an argument holds <word>, else
+# $answers/<service>_<command>, else lists nothing; an answer that reads FAIL exits 255 as the CLI does when the
+# session has expired.
 cat >"$bin/aws" <<'FAKE'
 #!/usr/bin/env bash
 echo "aws $*" >>"$FAKE_LOG"
 [ "$1 $2" = "--profile anhnv-stg" ] || { echo "fake aws: not --profile anhnv-stg first" >&2; exit 97; }
 [ "$3 $4" = "--region ap-southeast-1" ] || { echo "fake aws: not --region ap-southeast-1" >&2; exit 97; }
 file=$FAKE_DIR/answers/$5_$6
+for f in "$file"@*; do
+  [ -e "$f" ] || continue
+  case "$*" in *"${f##*@}"*) file=$f && break ;; esac
+done
 [ -e "$file" ] || exit 0
 [ "$(cat "$file")" != FAIL ] || { echo "Error when retrieving token from sso: Token has expired" >&2; exit 255; }
 cat "$file"
@@ -81,6 +87,31 @@ expect "and is marked ERROR, not none" bash -c 'grep -q "^ERROR DMS replication 
 expect "and nothing is said to be clean" bash -c '! grep -q "nothing left" "$1"' _ "$work/out"
 expect "the error says why" grep -q 'lists marked ERROR were not read' "$work/err"
 expect "the other lists still run" grep -q '^none  IAM roles$' "$work/out"
+
+# --- the two account-wide DMS roles -----------------------------------------------------------------------------------
+reset
+printf 'dms-vpc-role\tdms-cloudwatch-logs-role\n' >"$answers/iam_list-roles@dms-vpc-role"
+sweep
+expect "roles there before the session end 0" [ "$rc" = 0 ]
+expect "and each is kept as info" bash -c '
+  [ "$(grep -c "^info  account-wide DMS role dms-.*, no tag Lab=dms-migration" "$1")" = 2 ]' _ "$work/out"
+expect "and the tags of each are read by name" bash -c 'grep -q "iam list-role-tags --role-name dms-vpc-role " "$1" &&
+  grep -q "iam list-role-tags --role-name dms-cloudwatch-logs-role " "$1"' _ "$log"
+expect "and the lab-prefixed role list is not mixed up with them" grep -q '^none  IAM roles$' "$work/out"
+echo dms-migration >"$answers/iam_list-role-tags"
+sweep
+expect "a role the lab created, left after the destroy, ends 1" [ "$rc" = 1 ]
+expect "and is listed under its title" bash -c 'grep -A 1 "^LEFT  account-wide DMS role the lab created$" "$1" |
+  grep -qx dms-vpc-role' _ "$work/out"
+echo FAIL >"$answers/iam_list-role-tags"
+sweep
+expect "tags that cannot be read end 1, marked ERROR" bash -c '[ "$1" = 1 ] &&
+  grep -q "^ERROR tags of account-wide DMS role dms-vpc-role$" "$2" &&
+  ! grep -q "nothing left" "$2"' _ "$rc" "$work/out"
+reset
+sweep
+expect "no such role: none, no tag read" bash -c 'grep -q "^none  account-wide DMS roles$" "$1" &&
+  ! grep -q "list-role-tags" "$2"' _ "$work/out" "$log"
 
 # --- an expired session, a missing or wrong account -------------------------------------------------------------------
 reset

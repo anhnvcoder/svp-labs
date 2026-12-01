@@ -29,8 +29,13 @@ Quy ước chung (ngôn ngữ, tài liệu timeless, ADR, comment, Git, repo pub
 Mọi lệnh chạy từ gốc repo qua `Makefile`; `make help` liệt kê target.
 
 - `make docs-check`: markdownlint-cli2 và lychee `--offline` trên mọi `.md` (trừ phần chép của repo khác ở `drills/svp-backend/`,
-  `drills/svp-frontend/`), từ image ghim digest, không mạng, cần Docker. Thu hẹp: `make docs-check DOCS='<file hay glob>'`. CI chạy
-  cùng lệnh ở job `docs` của `.github/workflows/docs.yml`.
+  `drills/svp-frontend/`), từ image ghim digest, không mạng, cần Docker; rồi phép zsh trên cùng các file: trong khối code có rào (trừ
+  khối `json`), `$VAR:` là đỏ, kèm `file:dòng`, vì zsh đọc `:<chữ>` sau tên biến là modifier và nuốt mất nó; viết `${VAR}:`. Thu hẹp:
+  `make docs-check DOCS='<file hay glob>'`. CI chạy cùng lệnh ở job `docs` của `.github/workflows/docs.yml`.
+- `make aws-cmd-check`: mọi lệnh `aws` trong khối code shell của `.md` có profile (`AWS_PROFILE=<profile> aws …` hay `--profile`),
+  `--region`, `--no-cli-pager`; mọi `*/scripts/*.sh` (trừ `*-test.sh`) gọi `aws` có `--region`, có `--profile` trừ khi header ghi
+  `# Runs on: instance`, và `export AWS_PAGER=""` (bộ kiểm `scripts/aws-cmd-check.sh`). Thu hẹp: `DIRS=<bài>`; mặc định cả repo trừ
+  `drills/`.
 - `make diagrams`: sinh mỗi `docs/diagrams/<bài>/*.d2` thành `<tên>.svg` (sáng) và `<tên>-dark.svg` (tối) cạnh nguồn, D2 từ image ghim
   digest, không mạng. Thu hẹp: `NAMES='<bài>'` hay `NAMES='<bài>/<tên>'`; `PNG=1` thêm PNG để xem (không commit). Cách viết sơ đồ:
   [`docs/diagrams/README.md`](docs/diagrams/README.md).
@@ -41,8 +46,8 @@ Mọi lệnh chạy từ gốc repo qua `Makefile`; `make help` liệt kê targe
   version ở máy và CI. Không sửa tay các file đó.
 - `make inventory-check`: sinh vào thư mục tạm, đỏ và nêu file khi trang hay sơ đồ đã commit lệch, thiếu hay thừa. CI chạy cùng lệnh ở
   job `terraform` của `.github/workflows/labs.yml`.
-- `make check`: `docs-check`, `diagrams-check`, `inventory-check`, `test-guard`, `tf-check`, `go-test`, `shellcheck`, `script-test` trên
-  cả repo; `lock`, `lambda-build`, `diagrams`, `inventory` không nằm trong `check`.
+- `make check`: `docs-check`, `diagrams-check`, `inventory-check`, `test-guard`, `tf-check`, `go-test`, `shellcheck`, `script-test`,
+  `aws-cmd-check` trên cả repo; `lock`, `lambda-build`, `diagrams`, `inventory` không nằm trong `check`.
 - `make tf-check`: `fmt-check`, `validate`, `tflint`, `trivy`, `test` trên mọi thư mục `*.tf`; mỗi target cũng chạy riêng. Thu hẹp:
   `DIRS='<thư mục> …'`, mỗi mục là mọi thư mục `*.tf` bên dưới nó. `make fmt` ghi lại định dạng. trivy: HIGH, CRITICAL làm đỏ; ngoại lệ
   chỉ bằng `#trivy:ignore:<id>` ngay trên resource, lý do ở comment.
@@ -79,3 +84,6 @@ Các target Terraform và shellcheck chạy từ image ghim digest, cần Docker
   lệnh `terraform` theo khuôn của [`docs/terraform-commands.md`](docs/terraform-commands.md) (`-input=false`, `plan -out`, `show` ra thư
   mục buổi, `apply` đúng file plan). Buổi gỡ bằng `plan -destroy` theo cùng khuôn rồi apply file đó (không `terraform destroy` trần), và
   kết thúc bằng lệnh quét tài nguyên sót.
+- **Trước và sau buổi** theo [`docs/session-checks.md`](docs/session-checks.md): trạng thái account (sweep của đường chính sạch, một buổi
+  một account-ngày, quota), loại instance và version qua API, plugin Session Manager, mốc `timeline.tsv`, trần giờ và mốc gỡ, quét sót
+  của bài rồi của đường chính, đo phí thật bằng Cost Explorer. README bài viết lệnh cụ thể của bài và trỏ về trang đó.

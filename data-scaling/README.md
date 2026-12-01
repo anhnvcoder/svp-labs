@@ -11,8 +11,9 @@ DAX, Aurora Serverless v2, Aurora I/O-Optimized) ở [`docs/data-tier-options.md
 | --- | --- |
 | Dựng | Aurora writer và reader, RDS Multi-AZ và read replica, RDS Proxy; hai replication group Valkey; container partition |
 | Trả lời | Một RDS instance không đủ: replica trễ bao lâu, failover lỗi bao lâu, proxy và cluster mode đổi gì, partition rẻ hơn ra sao |
-| Phí | `postgres/` ~0,415 USD mỗi giờ, ≤ 1,23 mỗi buổi; `valkey/` ~0,143–0,181 mỗi giờ, ≤ 0,37 mỗi buổi; local 0 ([Chi phí](#chi-phí)) |
-| Thời gian | Ước tính, phút: `postgres/` dựng 35 + đo 55 + gỡ 25 ≈ 2 giờ; `valkey/` 15 + 37 + 15 ≈ 67; local ~10 ([cách tính](#chi-phí)) |
+| Phí | `postgres/` ~0,415 USD mỗi giờ, ≤ 1,43 mỗi buổi 2 giờ; `valkey/` ~0,143–0,181 mỗi giờ, ≤ 0,48 mỗi buổi 1 giờ; cả hai gồm phần GuardDuty; local 0 ([Chi phí](#chi-phí)) |
+| Thời gian | Ước tính, phút: `postgres/` dựng 35 + đo 55 + gỡ 25 = 115; `valkey/` 15 + 37 + 15 = 67; local ~10 ([cách tính](#chi-phí)) |
+| Trần giờ | Mỗi root một buổi, tính từ mốc `session-start` ([Trần giờ và mốc gỡ][sc-cap]). `postgres/`: 3 giờ (115 × 1,5 = 172,5, làm tròn lên 180), **mốc gỡ** 155 phút. `valkey/`: 1 giờ 45 phút (67 × 1,5 = 100,5, làm tròn lên 105), **mốc gỡ** 90 phút. Tới mốc gỡ thì sang [Dọn dẹp](#dọn-dẹp) dù phép đo chưa xong |
 
 ## Câu hỏi
 
@@ -50,8 +51,10 @@ failover ngắn hơn, hay cần nhiều bộ nhớ cache hơn một node.
   <img src="../docs/diagrams/data-scaling/overview.svg" alt="Lab data-scaling: ba phần chạy riêng, phần nào trả lời câu nào?">
 </picture>
 
-Ba phần không dùng chung tài nguyên nào, nên mỗi buổi dựng một phần hay cả hai. Mũi tên liền trong các sơ đồ dưới là dữ
-liệu đi, mũi tên đứt là điều khiển (lệnh SSM, đọc secret). AZ 1, AZ 2 là hai AZ đầu của region xếp theo tên.
+Ba phần không dùng chung tài nguyên nào. Mỗi root chạy một buổi riêng, ở hai ngày UTC khác nhau: Cost Explorer chỉ tách
+phí theo account và ngày ([một buổi một account-ngày][sc-state]), mà loader EC2, IPv4, secret và GuardDuty của hai root
+cùng dòng dịch vụ, nên gộp hai root vào một ngày thì phí của từng root không còn đọc được. Mũi tên liền trong các sơ đồ
+dưới là dữ liệu đi, mũi tên đứt là điều khiển (lệnh SSM, đọc secret). AZ 1, AZ 2 là hai AZ đầu của region xếp theo tên.
 
 Root `postgres/`:
 
@@ -136,7 +139,9 @@ Lý do các lựa chọn:
   thật trên loader (bước 7 phần `postgres/`, bước 6 phần `valkey/`). Không key pair, không cổng 22, IMDSv2 bắt buộc.
 - **Version.** Aurora lấy minor mới nhất của major 17 (Aurora đòi version đầy đủ); RDS Proxy nhận Aurora PostgreSQL
   từ 17.4 ở `ap-southeast-1` [N9]. RDS để `engine_version = "17"`, RDS chọn minor. Valkey 9.1, họ parameter group
-  `valkey9` [N24].
+  `valkey9` [N24]. Class, node type và version là biến của root (`aurora_instance_class`, `aurora_engine_major_version`,
+  `rds_instance_class`, `rds_engine_major_version`; `node_type`, `engine_version`), mặc định bằng các giá trị trên; chỉ
+  đổi khi API của region từ chối giá trị mặc định ([Điều kiện trước](#điều-kiện-trước)).
 - **Hai AZ.** DB subnet group và Multi-AZ của ElastiCache đều cần subnet, replica ở AZ khác [N16], [N21]. Writer Aurora ở
   AZ thứ nhất, reader ở AZ thứ hai, cùng promotion tier; loader ở AZ thứ nhất.
 - **Backup.** Aurora không tắt được backup, bài giữ 1 ngày [N14]; RDS nguồn phải bật backup để có read replica [N6], giữ 1
@@ -162,6 +167,25 @@ Lý do các lựa chọn:
   có [N22].
 - **Failover Valkey.** `test-failover` một lần mỗi lệnh, không lặp: AWS giới hạn số shard failover trong 24 giờ trượt và
   với cluster mode, lần sau phải chờ lần trước thay node xong [N23].
+- **Qua rào của tổ chức.** RCP `data-perimeter` của tổ chức ([`org-policies`][infra-org]) chặn S3, SQS, KMS, Secrets
+  Manager, STS của account thành viên khi principal ngoài tổ chức, khi dịch vụ gọi thay một account ngoài tổ chức, hay
+  khi không TLS. Hai luồng của bài qua được. RDS nhận role của proxy với tư cách principal dịch vụ, mà
+  `EnforceOrgIdentities` bỏ qua; `EnforceConfusedDeputyProtection` chỉ chặn khi request có `aws:SourceAccount` mà
+  `aws:SourceOrgID` khác tổ chức, và AWS điền `aws:SourceOrgID` cho account thành viên [N38]. Rồi proxy đọc secret bằng
+  phiên của role đó, loader đọc secret bằng role của nó: principal trong tổ chức, qua HTTPS. Secret mã hoá bằng khoá
+  `aws/secretsmanager`, khoá AWS managed mà RCP không áp lên [N37]; RCP của tổ chức không có action nào của RDS hay
+  ElastiCache. Test `rds-proxy`
+  ghim trust và hai statement của role theo trang quyền của RDS Proxy [N10], test `loader` ghim quyền đọc đúng secret
+  của phần. Rủi ro chỉ lộ khi chạy: proxy không đọc được secret thì target của nó không `AVAILABLE` (bảng [Lỗi apply đã
+  biết](#lỗi-apply-đã-biết)).
+- **Plan lần hai không đổi gì.** Code viết thuộc tính theo dạng AWS lưu. Access string của user Valkey theo thứ tự
+  ElastiCache lưu và trả lại: trạng thái, khoá, kênh, luật lệnh; không có `db=` (đường chính học được rằng ElastiCache
+  dời `db=` về cuối, [`elasticache`][infra-elasticache]); test `valkey` ghim nguyên chuỗi. Aurora nhận version đầy đủ của
+  data source; RDS `engine_version = "17"` là tiền tố mà provider so với bản AWS chọn; Valkey `9.1` như đường chính.
+  Parameter group của RDS, Aurora là mặc định; của Valkey chỉ có `cluster-enabled`, không `apply_method`. Hai drift đã
+  biết: AMI mới của Amazon Linux 2023 ra giữa hai plan làm `aws_instance` của loader `must be replaced` (AMI đọc từ tham
+  số SSM mỗi lần plan); minor mới của Aurora PostgreSQL ra giữa hai plan làm cluster `will be updated in-place`. Mọi
+  drift khác là lỗi code (bước 6 của phần `postgres/`, bước 5 của phần `valkey/`).
 
 Partition `timeline` (câu 5, local):
 
@@ -201,7 +225,11 @@ Partition `timeline` (câu 5, local):
 
 ## Đo gì
 
-Các số đo dưới đây theo định nghĩa của bài; mốc thời gian theo đồng hồ của loader, in kèm UTC.
+Các số đo dưới đây theo định nghĩa của bài; mốc thời gian theo đồng hồ của loader, in kèm UTC. Nơi ghi: các bước đo của
+[Chạy buổi](#chạy-buổi) chạy mỗi lệnh của `pg-session.sh`, `kv-session.sh` qua hàm `measure`, hàm này ghi vào
+`measure.txt` của thư mục buổi một dòng `# <lệnh> at <giờ UTC>` rồi output của lệnh; output của `partition.sh` vào một
+file của `.session/local/` (phần local không phải buổi trên account). Giờ của các pha (dựng, đo, gỡ)
+nằm ở `timeline.tsv` ([Mốc thời gian của buổi][sc-mark]). Hai file đó là phụ lục số đo của ADR kết luận.
 
 **Tải ghi đều** (câu 1, 4): `pg.sh load <đích> 50 <giây>`: `pgbench` 4 client, tốc độ cố định 50 giao dịch mỗi giây, mỗi
 giao dịch cộng một lượt xem vào `view_counts` và thêm một `likes` của một video ngẫu nhiên, như engagement-service. Dữ
@@ -274,9 +302,9 @@ chạy trên máy, không tạo gì trên AWS.
 
 ## Chi phí
 
-Đơn giá on-demand, USD, `ap-southeast-1`, đọc 2026-11-18 từ file Price List bulk công khai và trang giá (cột nguồn).
-Free Tier không tính. Buổi của `postgres/` tính 2 giờ với cả ba biến bật; buổi của `valkey/` 1 giờ, tính như
-`svp-lab-ds-cme` có ba shard cả giờ. Phần local (câu 5) không tốn tiền AWS.
+Đơn giá on-demand, USD, `ap-southeast-1`, đọc 2026-11-18 từ file Price List bulk công khai và trang giá (cột nguồn);
+dòng GuardDuty đọc 2026-12-02. Free Tier không tính. Buổi của `postgres/` tính 2 giờ với cả ba biến bật; buổi của
+`valkey/` 1 giờ, tính như `svp-lab-ds-cme` có ba shard cả giờ. Phần local (câu 5) không tốn tiền AWS.
 
 Thời gian ở tóm tắt là ước tính, chưa đo; AWS không công bố thời gian tạo, xoá Aurora, RDS, RDS Proxy hay ElastiCache
 node-based:
@@ -315,6 +343,9 @@ node-based:
 | Secret Secrets Manager, tính theo giờ khi lưu dưới một tháng | secret-tháng | 0,40 | [P6] | 2026-11-18 |
 | API Secrets Manager | 10 000 request | 0,05 | [P6] | 2026-11-18 |
 | Chuyển dữ liệu giữa hai AZ, mỗi chiều phía EC2 | GB | 0,01 | [P5], [P10] | 2026-11-18 |
+| GuardDuty RDS Protection, sự kiện đăng nhập | vCPU-tháng | 1,22 | [P12] | 2026-12-02 |
+| GuardDuty, sự kiện CloudTrail phân tích | 1 triệu event | 4,60 | [P12] | 2026-12-02 |
+| GuardDuty, VPC Flow Logs và DNS log phân tích (500 GB đầu mỗi tháng) | GB | 1,15 | [P12] | 2026-12-02 |
 
 Không tính:
 
@@ -353,7 +384,8 @@ Phần `postgres/`, mỗi buổi 2 giờ:
 | Giữa hai AZ: loader tới instance ở AZ thứ hai, ước dưới 2 GB mỗi chiều | 2 × 2 × 0,01 | ≤ 0,04 |
 | CPU credit của loader: tối đa 2 vCPU trên mức nền 20 % [N29] suốt buổi | 2 × 0,8 × 2 × 0,04 | ≤ 0,13 |
 | API Secrets Manager, mỗi lệnh `pg.sh` một request | dưới 1 000 request | < 0,01 |
-| **Cộng mỗi buổi** | | **≤ 1,23** |
+| GuardDuty (chú thích dưới) | RDS: tới 10 vCPU × 2 giờ × 1,22 / 730 ≈ 0,03; giả định tới 10 000 sự kiện CloudTrail × 4,60 / 10⁶ ≈ 0,05; dưới 100 MB flow log và DNS log × 1,15 / GB ≈ 0,12 | < 0,20 |
+| **Cộng mỗi buổi** | | **≤ 1,43** |
 
 Aurora I/O ước từ tải của buổi: 50 giao dịch mỗi giây trong 2 giờ là 360 000 giao dịch; tính tối đa hai I/O ghi mỗi
 giao dịch và câu đọc nằm trong bộ nhớ đệm của instance (dữ liệu dưới 1 GB, instance 4 GiB [N12]), dưới 1 000 000 I/O.
@@ -378,7 +410,8 @@ Phần `valkey/`, mỗi buổi 1 giờ:
 | Giữa hai AZ: `valkey-benchmark` tới node ở AZ thứ hai, ước dưới 5 GB mỗi chiều | 2 × 5 × 0,01 | ≤ 0,10 |
 | CPU credit của loader | 2 × 0,8 × 1 × 0,04 | ≤ 0,07 |
 | API Secrets Manager | dưới 1 000 request | < 0,01 |
-| **Cộng mỗi buổi** | | **≤ 0,37** |
+| GuardDuty (chú thích dưới) | giả định tới 10 000 sự kiện CloudTrail × 4,60 / 10⁶ ≈ 0,05; dưới 50 MB flow log và DNS log × 1,15 / GB ≈ 0,06 | < 0,11 |
+| **Cộng mỗi buổi** | | **≤ 0,48** |
 
 Node ElastiCache on-demand tính từ lúc node `available` tới khi bị xoá, mỗi giờ lẻ tính tròn một giờ [P11]: bảng trên
 đúng khi mọi node sống dưới 60 phút. Các bước 9–11 của phần `valkey/` ở [Chạy buổi](#chạy-buổi) có thời lượng định sẵn
@@ -387,24 +420,179 @@ số AWS công bố, nên gỡ ngay sau bước 11. Sáu node dựng từ đầu
 6 × 0,0192 = 0,1152. Chạy lại reshard lên bốn shard (bước 10) dẫn tới trường hợp đó, cộng hai node của shard thứ tư:
 2 × 0,0192 = 0,0384 mỗi giờ.
 
+Dòng GuardDuty là phí ẩn của nền tổ chức ([Phí ẩn của nền tổ chức][sc-hidden]): GuardDuty bật mọi gói bảo vệ cho account
+thành viên. RDS Protection theo dõi sự kiện đăng nhập của Aurora PostgreSQL và RDS for PostgreSQL [N41] và tính theo vCPU
+của instance được theo dõi [P12]; bảng đếm cả standby của Multi-AZ (trang AWS không nói nó có được tính) nên là cận
+trên: 2 instance Aurora `db.t4g.medium` và 2 instance RDS `db.t4g.micro`, cộng standby, mỗi instance 2 vCPU [N12]. Sự
+kiện CloudTrail đến từ apply, gỡ và các lệnh `ssm`, `rds`, `elasticache`, `cloudwatch` của script buổi; flow log và DNS
+log tăng theo số kết nối mới của loader (burst `pgbench -C`, probe mỗi 500 ms). ElastiCache không có gói GuardDuty
+riêng; loader không tính theo vCPU vì tổ chức không để GuardDuty tự cài agent Runtime Monitoring lên EC2. Account trong
+30 ngày dùng thử GuardDuty không có dòng này trên Cost Explorer.
+
 So ElastiCache Serverless: tối thiểu 0,1 GB × 0,101 = 0,0101 mỗi giờ cho dữ liệu, cộng ECPU (mỗi KB đọc hay ghi một
 ECPU [P11]); 10 000 request mỗi giây dưới 1 KB là 36 000 000 ECPU mỗi giờ, 36 × 0,0027 ≈ 0,097. Hai node
 `cache.t4g.micro` của group cluster mode tắt là 0,0384 mỗi giờ, bất kể tải.
 
 ## Điều kiện trước
 
-- [ ] **Account `svp-stg`** có và profile `anhnv-stg` ghi vào nó (runbook
-  [`accounts-setup.md`](https://github.com/anhnvcoder/svp-infra/blob/main/docs/runbooks/accounts-setup.md) của
-  `svp-infra`). Bài chỉ dùng region `ap-southeast-1`.
+Mỗi root một buổi: chạy lại mục này trước mỗi buổi, với các mục ghi "(phần `postgres/`)" hay "(phần `valkey/`)" theo
+root của buổi. Khuôn chung và lý do ở [Kiểm buổi của lab SAP](../docs/session-checks.md). Lệnh chỉ đọc; mọi lệnh chạy
+từ gốc repo `svp-labs`. Phần local (câu 5) không chạm AWS: chỉ cần Docker trên máy, các mục account, quota, loại
+instance và thư mục buổi không áp dụng cho nó.
+
 - [ ] **Trên máy:** AWS CLI v2, `jq`, Terraform 1.15; phần local cần Docker.
-- [ ] **Repo:** PR của bài đã merge; chạy từ gốc repo `svp-labs`, trên `main`.
-- [ ] **Biến account:** `SVP_AWS_STG_ACCOUNT_ID` (12 số của account `svp-stg`) export trong terminal, không ghi vào file
-  nào; mọi script buổi đọc nó.
-- [ ] **Thư mục buổi** đặt ngay đầu buổi, cùng terminal với mọi lệnh sau (lý do:
-  [`docs/terraform-commands.md`](../docs/terraform-commands.md#thư-mục-buổi)):
+- [ ] **Mã nguồn:** gốc repo `svp-labs` trên `main`, sau khi PR của bài đã merge.
+- [ ] **Profile** `anhnv-stg` (account `svp-stg`) đã ghi như trang
+  [thiết lập account của `svp-infra`](https://github.com/anhnvcoder/svp-infra/blob/main/docs/runbooks/accounts-setup.md); đăng nhập SSO một
+  lần cho mọi profile cùng phiên. Bài chỉ dùng region `ap-southeast-1`.
 
   ```sh
-  export SVP_LAB_SESSION_DIR="$PWD/.session/data-scaling-$(date -u +%Y%m%dT%H%M%SZ)" && mkdir -p "$SVP_LAB_SESSION_DIR"
+  AWS_PROFILE=anhnv-sso aws sso login --no-cli-pager --region us-east-1
+  ```
+
+- [ ] **Biến account:** `SVP_AWS_STG_ACCOUNT_ID` (12 số của account `svp-stg`) export trong terminal, không ghi vào file
+  nào; mọi script buổi đọc nó để kiểm account.
+- [ ] **Trạng thái account** ([Trạng thái account trước buổi][sc-state]), trước khi tạo thư mục buổi. Không buổi nào
+  khác trong ngày UTC hôm nay, ở repo này và ở bản clone `svp-infra` (ở đây là `../infra`; clone ở chỗ khác thì đổi
+  đường dẫn); hai root của bài cũng không chung một ngày:
+
+  ```sh
+  find .session -maxdepth 1 -name "*-$(date -u +%Y%m%d)T*"
+  (cd ../infra && find .session -maxdepth 1 -name "$(date -u +%Y%m%d)T*")
+  ```
+
+  - **Mong đợi:** không dòng nào (hay `No such file or directory`). Có dòng: account đã có buổi hôm nay, dời buổi sang
+    ngày UTC khác (Cost Explorer không tách được phí của hai buổi).
+
+  Account `svp-stg` sạch: sweep của đường chính, với biến account đã export theo
+  [Mở terminal](https://github.com/anhnvcoder/svp-infra/blob/main/docs/runbooks/session-stg.md#mở-terminal), rồi sweep
+  của bài (tài nguyên sót từ buổi của root kia).
+
+  ```sh
+  (cd ../infra && aws/scripts/sweep.sh stg)
+  data-scaling/scripts/sweep.sh
+  ```
+
+  - **Mong đợi:** cả hai exit 0; dòng `kept` của lượt đầu là phần đường chính giữ giữa các buổi; lượt sau in
+    `sweep: nothing left`. Còn tài nguyên khác: không mở buổi, dọn trước theo lệnh sweep in ra.
+  - **Dán lại** dòng cuối của mỗi lượt.
+
+- [ ] **Quota.** Mỗi root dựng một VPC và một loader `t4g.small` (2 vCPU [N29]). Lệnh đọc quota `VPCs per Region` cùng
+  số VPC đang có, rồi quota vCPU `Running On-Demand Standard (A, C, D, H, I, M, R, T, Z) instances` mà `t4g` thuộc về
+  [N39]; khuôn tìm mã quota theo tên rồi đọc mức đang áp, như [Trạng thái account trước buổi][sc-state]. Quota khác bài
+  dùng ít so với mức mặc định: phần `postgres/` 4 instance trên 40 `DB instances` (instance Aurora cũng tính), 1 trên 40
+  `DB clusters`, 1 trên 20 `Proxies` [N40]; phần `valkey/` 6 node (tới 10 khi reshard lên bốn shard) trên 300
+  `Nodes per Region`, 1 user, 1 user group [N42].
+
+  ```sh
+  for q in 'vpc|VPCs per Region' 'ec2|Running On-Demand Standard (A, C, D, H, I, M, R, T, Z) instances'; do
+    code=$(AWS_PROFILE=anhnv-stg aws --no-cli-pager service-quotas list-aws-default-service-quotas --region ap-southeast-1 \
+      --service-code "${q%%|*}" --query "Quotas[?QuotaName=='${q#*|}'].QuotaCode | [0]" --output text)
+    AWS_PROFILE=anhnv-stg aws --no-cli-pager service-quotas get-service-quota --region ap-southeast-1 \
+      --service-code "${q%%|*}" --quota-code "$code" --query 'Quota.[QuotaName,Value]' --output text
+  done
+  AWS_PROFILE=anhnv-stg aws --no-cli-pager ec2 describe-vpcs --region ap-southeast-1 --query 'length(Vpcs)' --output text
+  ```
+
+  - **Mong đợi:** ba dòng: `VPCs per Region` với một số, quota vCPU với số ít nhất 2 (account sạch không còn instance
+    chạy), rồi số VPC đang có, nhỏ hơn quota VPC ít nhất 1. `NoSuchResourceException`: account chưa có mức áp riêng, đọc
+    mức mặc định bằng `get-aws-default-service-quota` thay `get-service-quota`.
+  - **Thiếu:** xin thêm ở console Service Quotas, chờ `APPROVED` rồi mới mở buổi.
+  - **Dán lại** output.
+
+- [ ] **File biến của root**, chép từ file mẫu nếu chưa có (git bỏ qua `*.auto.tfvars`). Giá trị thay thế ở mục dưới ghi
+  vào file này, mỗi biến một dòng.
+
+  ```sh
+  [ -e data-scaling/postgres/postgres.auto.tfvars ] \
+    || cp data-scaling/postgres/postgres.auto.tfvars.example data-scaling/postgres/postgres.auto.tfvars
+  [ -e data-scaling/valkey/valkey.auto.tfvars ] \
+    || cp data-scaling/valkey/valkey.auto.tfvars.example data-scaling/valkey/valkey.auto.tfvars
+  cat data-scaling/postgres/postgres.auto.tfvars data-scaling/valkey/valkey.auto.tfvars
+  ```
+
+  - **Mong đợi:** file `postgres/` bật `aurora`, `rds`, `proxy`; file `valkey/` có `shards = 2`. File còn từ buổi trước
+    có `shards` khác 2 hay dòng thay thế cũ: đưa `shards` về 2, bỏ dòng thay thế, rồi kiểm lại ở mục dưới.
+
+- [ ] **Loại instance và version** ([Kiểm loại instance và version][sc-types]). Module `network` đặt subnet của loader ở
+  AZ đầu tiên (theo tên) mà account thấy, hai subnet data ở hai AZ đầu; database và node nằm trong hai AZ đó. Mọi buổi:
+
+  ```sh
+  AWS_PROFILE=anhnv-stg aws --no-cli-pager ec2 describe-availability-zones --region ap-southeast-1 \
+    --filters Name=state,Values=available Name=zone-type,Values=availability-zone \
+    --query 'sort(AvailabilityZones[].ZoneName)[0:2]' --output text
+  AWS_PROFILE=anhnv-stg aws --no-cli-pager ec2 describe-instance-type-offerings --region ap-southeast-1 \
+    --location-type availability-zone --filters Name=instance-type,Values=t4g.small \
+    --query 'sort(InstanceTypeOfferings[].Location)' --output text
+  ```
+
+  - **Mong đợi:** dòng đầu là hai AZ (ví dụ `ap-southeast-1a ap-southeast-1b`); dòng sau có AZ đầu trong đó.
+  - **Thiếu `t4g.small` ở AZ đầu:** không mở buổi; đổi AZ là sửa module `network` bằng PR.
+
+  Phần `postgres/`: version Aurora PostgreSQL 17 mới nhất (bản data source của module `aurora` chọn), các version 17 mà
+  Aurora mở với `db.t4g.medium` kèm AZ, rồi các version 17 của RDS for PostgreSQL `db.t4g.micro` gp3 nhận Multi-AZ và
+  read replica, kèm AZ.
+
+  ```sh
+  AWS_PROFILE=anhnv-stg aws --no-cli-pager rds describe-db-engine-versions --region ap-southeast-1 \
+    --engine aurora-postgresql --query "DBEngineVersions[?starts_with(EngineVersion, '17.')].EngineVersion | [-1]" \
+    --output text
+  AWS_PROFILE=anhnv-stg aws --no-cli-pager rds describe-orderable-db-instance-options --region ap-southeast-1 \
+    --engine aurora-postgresql --db-instance-class db.t4g.medium \
+    --query "OrderableDBInstanceOptions[?starts_with(EngineVersion, '17.')].[EngineVersion,join(',', AvailabilityZones[].Name)]" \
+    --output text
+  AWS_PROFILE=anhnv-stg aws --no-cli-pager rds describe-orderable-db-instance-options --region ap-southeast-1 \
+    --engine postgres --db-instance-class db.t4g.micro \
+    --query "OrderableDBInstanceOptions[?starts_with(EngineVersion, '17.') && StorageType=='gp3' && MultiAZCapable && ReadReplicaCapable].[EngineVersion,join(',', AvailabilityZones[].Name)]" \
+    --output text
+  ```
+
+  - **Mong đợi:** dòng đầu là một version `17.x`, từ 17.4 trở lên (RDS Proxy nhận Aurora PostgreSQL 17 từ 17.4 [N9]);
+    lệnh thứ hai có dòng của đúng version đó kèm cả hai AZ; lệnh thứ ba có ít nhất một dòng `17.x` kèm cả hai AZ.
+  - **Thiếu:** ghi giá trị thay thế vào `data-scaling/postgres/postgres.auto.tfvars`, rồi chạy lại lệnh với giá trị đó.
+    Aurora: `aurora_instance_class = "db.t4g.large"`; không class nào mở version mới nhất của 17:
+    `aurora_engine_major_version = "16"` (RDS Proxy nhận 16 từ 16.1 [N9]; lệnh đổi `'17.'` thành `'16.'`). RDS:
+    `rds_instance_class = "db.t4g.small"`; thiếu 17 ở mọi class: `rds_engine_major_version = "16"`. Class đổi thì phí mỗi
+    giờ đổi theo trang giá ở [Chi phí](#chi-phí).
+
+  Phần `valkey/`: các version Valkey và họ parameter group của region. ElastiCache không có API liệt kê loại node theo
+  region [N25]: `cache.t4g.micro` chỉ kiểm được lúc apply (bảng [Lỗi apply đã biết](#lỗi-apply-đã-biết)).
+
+  ```sh
+  AWS_PROFILE=anhnv-stg aws --no-cli-pager elasticache describe-cache-engine-versions --region ap-southeast-1 \
+    --engine valkey --query 'CacheEngineVersions[].[EngineVersion,CacheParameterGroupFamily]' --output text
+  ```
+
+  - **Mong đợi:** có dòng `9.1` với `valkey9`.
+  - **Thiếu:** `engine_version = "<major>.<minor>"` một version từ 8.0 mà lệnh in, trong
+    `data-scaling/valkey/valkey.auto.tfvars`; module lấy họ parameter group theo major. Với 8.x, `SELECT` khác 0 ở group
+    cluster mode trả lỗi ([Thiết kế](#thiết-kế), database số).
+  - **Dán lại** output của các lệnh.
+
+- [ ] **Plugin Session Manager:** không cần. Script buổi và các bước kiểm loader điều khiển loader bằng Run Command
+  (`ssm send-command`), không lệnh nào của trang này mở `ssm start-session` ([Plugin Session Manager][sc-plugin]).
+- [ ] **Thư mục buổi** ([`terraform-commands.md`](../docs/terraform-commands.md#thư-mục-buổi)), tên có root của buổi,
+  cùng terminal với mọi lệnh sau. Buổi của `postgres/`:
+
+  ```sh
+  export SVP_LAB_SESSION_DIR="$PWD/.session/data-scaling-postgres-$(date -u +%Y%m%dT%H%M%SZ)" && mkdir -p "$SVP_LAB_SESSION_DIR"
+  ```
+
+  Buổi của `valkey/`:
+
+  ```sh
+  export SVP_LAB_SESSION_DIR="$PWD/.session/data-scaling-valkey-$(date -u +%Y%m%dT%H%M%SZ)" && mkdir -p "$SVP_LAB_SESSION_DIR"
+  ```
+
+- [ ] **Hàm `measure`** trong cùng terminal: chạy một lệnh, ghi vào `measure.txt` của thư mục buổi một dòng
+  `# <lệnh> at <giờ UTC>` rồi output của lệnh, vẫn in ra màn hình; trả exit code của chính lệnh đó, nên mốc nối sau nó
+  bằng `&&` chỉ ghi khi lệnh thành công. Terminal mới thì export lại thư mục buổi và định nghĩa lại hàm.
+
+  ```sh
+  measure() {
+    printf '# %s at %s\n' "$*" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" | tee -a "${SVP_LAB_SESSION_DIR:?}/measure.txt"
+    "$@" > >(tee -a "${SVP_LAB_SESSION_DIR:?}/measure.txt") 2>&1
+  }
   ```
 
 - [ ] **Lab chạy trước:** không cần; bài không đọc tài nguyên của lab khác, hai root không đọc tài nguyên của nhau.
@@ -415,23 +603,30 @@ Mọi lệnh `terraform` theo khuôn của [`docs/terraform-commands.md`](../doc
 Buổi chạy trong account `svp-stg` bằng profile `anhnv-stg`, region `ap-southeast-1`. Mỗi lệnh `start` in một command
 id: ghi lại để đọc bằng `result`.
 
+Mốc của buổi ghi vào `timeline.tsv` của thư mục buổi ([Mốc thời gian của buổi][sc-mark]), mỗi mốc chỉ khi bước của nó
+exit 0. Giữa các bước, xem đã qua bao nhiêu phút từ `session-start` bằng lệnh của [Trần giờ và mốc gỡ][sc-cap]: tới
+**mốc gỡ** (155 phút với `postgres/`, 90 phút với `valkey/`) thì sang [Dọn dẹp](#dọn-dẹp) dù phép đo chưa xong, số đo dở
+ghi như vậy. Lệnh nào đỏ: tra [Lỗi apply đã biết](#lỗi-apply-đã-biết) trước khi chạy lại. Lệnh đo chạy qua hàm `measure`
+của [Điều kiện trước](#điều-kiện-trước), nên số đo nằm trong `measure.txt` của thư mục buổi.
+
 ### Phần `postgres/` (câu 1, 2, 4)
 
-1. **Kiểm account** trước lệnh ghi đầu tiên.
+1. **Kiểm account** trước lệnh ghi đầu tiên; mốc `session-start` chỉ ghi khi lệnh đọc account exit 0.
 
    ```sh
-   AWS_PROFILE=anhnv-stg aws sts get-caller-identity --no-cli-pager --query Account --output text \
-     --region ap-southeast-1
+   AWS_PROFILE=anhnv-stg aws sts get-caller-identity --no-cli-pager --query Account --output text --region ap-southeast-1 \
+     && printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" session-start \
+       >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"
    ```
 
    - Mong đợi, dán lại: 12 số bằng `$SVP_AWS_STG_ACCOUNT_ID`.
    - Bẫy: số khác thì dừng; profile đang trỏ account khác.
 
-2. **Chọn phần của buổi:** chép file mẫu (bật cả ba biến `aurora`, `rds`, `proxy`). Muốn bỏ proxy thì đặt `proxy =
-   false` trong file chép.
+2. **Chọn phần của buổi:** đọc file biến đã chép ở [Điều kiện trước](#điều-kiện-trước) (bật cả ba biến `aurora`, `rds`,
+   `proxy`, cùng các dòng thay thế nếu có). Muốn bỏ proxy thì đặt `proxy = false` trong file đó.
 
    ```sh
-   cp data-scaling/postgres/postgres.auto.tfvars.example data-scaling/postgres/postgres.auto.tfvars
+   cat data-scaling/postgres/postgres.auto.tfvars
    ```
 
 3. **Init.** Root không có backend: state là file local, `init` chỉ tải provider theo lock file đã commit.
@@ -457,20 +652,24 @@ id: ghi lại để đọc bằng `result`.
      biến bật như file mẫu); mọi dòng `will be created`.
    - Phần chênh: `proxy = false` bớt 9 `to add` (8 tài nguyên của `module.rds_proxy` và luật vào từ proxy ở
      `module.aurora`); `rds = false` bớt 5 (`module.rds`); `aurora = false` (cần `proxy = false`) bớt thêm 6.
-   - Bẫy: `No value for required variable` là thiếu `TF_VAR_account_id` (biến account chưa export). Có `destroyed` hay
+   - Bẫy: `Invalid value for variable` kèm `account_id must be the 12 digits of an AWS account id.` là
+     `SVP_AWS_STG_ACCOUNT_ID` chưa export trong terminal (Terraform nhận chuỗi rỗng) hay sai dạng. Có `destroyed` hay
      `must be replaced`, hay số khác mong đợi: không apply, dán các dòng đó
      ([Đọc plan](../docs/terraform-commands.md#đọc-plan)).
 
-5. **Apply** đúng file plan đã đọc.
+5. **Apply** đúng file plan đã đọc, giữa hai mốc `apply-start`, `apply-end`.
 
    ```sh
+   printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" apply-start \
+     >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"
    AWS_PROFILE=anhnv-stg terraform -chdir=data-scaling/postgres apply -input=false data-scaling-postgres.tfplan \
-     && rm data-scaling/postgres/data-scaling-postgres.tfplan
+     && rm data-scaling/postgres/data-scaling-postgres.tfplan \
+     && printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" apply-end \
+         >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"
    ```
 
    - Mong đợi, dán lại: `Apply complete!` cùng output `loader_instance_id`, `aurora_endpoints`, `proxy_endpoint`.
-   - Bẫy: lỗi giữa chừng thì đọc lỗi, đừng apply lại ngay
-     ([Khi apply lỗi giữa chừng](../docs/terraform-commands.md#khi-apply-lỗi-giữa-chừng)).
+   - Bẫy: lỗi giữa chừng thì đọc lỗi, đừng apply lại ngay: [Lỗi apply đã biết](#lỗi-apply-đã-biết).
 
 6. **Plan lại**, không `-out`: code và account phải khớp.
 
@@ -481,7 +680,9 @@ id: ghi lại để đọc bằng `result`.
    ```
 
    - Mong đợi: `No changes. Your infrastructure matches the configuration.`
-   - Bẫy: còn dòng đổi là lỗi code: dán plan, không apply.
+   - Bẫy: không apply dòng đổi nào. Chỉ `ami` của `module.loader.aws_instance.this` (`must be replaced`) hay
+     `engine_version` của `module.aurora[0].aws_rds_cluster.this` là drift đã biết ([Thiết kế](#thiết-kế)): đo tiếp. Dòng
+     khác là lỗi code: dán plan.
 
 7. **Chờ SSM agent và script boot của loader**, rồi kiểm công cụ trên loader. Lệnh thứ hai in một command id; lệnh thứ
    ba đọc kết quả của id đó.
@@ -520,8 +721,8 @@ id: ghi lại để đọc bằng `result`.
    `pg.sh`). Hai lệnh trả về ngay.
 
    ```sh
-   data-scaling/scripts/pg-session.sh start load aurora-writer 50 3300
-   data-scaling/scripts/pg-session.sh start load rds 50 3300
+   measure data-scaling/scripts/pg-session.sh start load aurora-writer 50 3300
+   measure data-scaling/scripts/pg-session.sh start load rds 50 3300
    ```
 
    - Mong đợi: hai command id; ghi lại, đọc kết quả ở bước 15.
@@ -529,9 +730,9 @@ id: ghi lại để đọc bằng `result`.
 10. **Câu 1, độ trễ replica**, sau khi tải chạy ít nhất 2 phút. Mỗi lệnh `lag` mất khoảng một phút.
 
     ```sh
-    data-scaling/scripts/pg-session.sh run lag aurora-writer aurora-reader 30
-    data-scaling/scripts/pg-session.sh run lag rds rds-replica 30
-    data-scaling/scripts/pg-session.sh metrics lag 15
+    measure data-scaling/scripts/pg-session.sh run lag aurora-writer aurora-reader 30
+    measure data-scaling/scripts/pg-session.sh run lag rds rds-replica 30
+    measure data-scaling/scripts/pg-session.sh metrics lag 15
     ```
 
     - Mong đợi, dán lại: hai dòng `replica lag … over 30 samples` và ba dòng metric.
@@ -539,10 +740,10 @@ id: ghi lại để đọc bằng `result`.
 11. **Câu 4, p95 đọc** trên endpoint ghi rồi endpoint đọc, trong lúc tải chạy. Mỗi lệnh 2 phút.
 
     ```sh
-    data-scaling/scripts/pg-session.sh run read aurora-writer 100 120
-    data-scaling/scripts/pg-session.sh run read aurora-reader 100 120
-    data-scaling/scripts/pg-session.sh run read rds 100 120
-    data-scaling/scripts/pg-session.sh run read rds-replica 100 120
+    measure data-scaling/scripts/pg-session.sh run read aurora-writer 100 120
+    measure data-scaling/scripts/pg-session.sh run read aurora-reader 100 120
+    measure data-scaling/scripts/pg-session.sh run read rds 100 120
+    measure data-scaling/scripts/pg-session.sh run read rds-replica 100 120
     ```
 
     - Mong đợi, dán lại: bốn dòng `p95 read latency`.
@@ -552,12 +753,12 @@ id: ghi lại để đọc bằng `result`.
     s, đọc hai kết quả bằng hai command id.
 
     ```sh
-    data-scaling/scripts/pg-session.sh start probe write 300 aurora-writer proxy
-    data-scaling/scripts/pg-session.sh start probe read 300 aurora-1 aurora-2
-    data-scaling/scripts/pg-session.sh failover aurora
-    data-scaling/scripts/pg-session.sh result <command id của probe write>
-    data-scaling/scripts/pg-session.sh result <command id của probe read>
-    data-scaling/scripts/pg-session.sh events 30
+    measure data-scaling/scripts/pg-session.sh start probe write 300 aurora-writer proxy
+    measure data-scaling/scripts/pg-session.sh start probe read 300 aurora-1 aurora-2
+    measure data-scaling/scripts/pg-session.sh failover aurora
+    measure data-scaling/scripts/pg-session.sh result <command id của probe write>
+    measure data-scaling/scripts/pg-session.sh result <command id của probe read>
+    measure data-scaling/scripts/pg-session.sh events 30
     ```
 
     - Mong đợi, dán lại: các dòng `== …`, `error window …`, `chain …`, `attempts: …` và các sự kiện.
@@ -568,10 +769,10 @@ id: ghi lại để đọc bằng `result`.
     failover.
 
     ```sh
-    data-scaling/scripts/pg-session.sh start probe write 600 rds
-    data-scaling/scripts/pg-session.sh failover rds
-    data-scaling/scripts/pg-session.sh result <command id của probe>
-    data-scaling/scripts/pg-session.sh events 30
+    measure data-scaling/scripts/pg-session.sh start probe write 600 rds
+    measure data-scaling/scripts/pg-session.sh failover rds
+    measure data-scaling/scripts/pg-session.sh result <command id của probe>
+    measure data-scaling/scripts/pg-session.sh events 30
     ```
 
     - Mong đợi, dán lại: kết quả probe sau 600 s và các sự kiện.
@@ -580,34 +781,39 @@ id: ghi lại để đọc bằng `result`.
     đọc 5 phút gần nhất.
 
     ```sh
-    data-scaling/scripts/pg-session.sh run burst aurora-writer 50 60
-    data-scaling/scripts/pg-session.sh metrics burst 5
-    data-scaling/scripts/pg-session.sh run burst proxy 50 60
-    data-scaling/scripts/pg-session.sh metrics burst 5
+    measure data-scaling/scripts/pg-session.sh run burst aurora-writer 50 60
+    measure data-scaling/scripts/pg-session.sh metrics burst 5
+    measure data-scaling/scripts/pg-session.sh run burst proxy 50 60
+    measure data-scaling/scripts/pg-session.sh metrics burst 5
     ```
 
     - Mong đợi, dán lại: hai khối `burst …` và hai lần bốn dòng metric.
     - Bẫy: hai burst cách nhau ít nhất 6 phút, nếu không hai cửa sổ metric chồng nhau.
 
-15. **Đọc kết quả hai lệnh tải** của bước 9 khi chúng xong.
+15. **Đọc kết quả hai lệnh tải** của bước 9 khi chúng xong, hết đo: mốc `measure-end` chỉ ghi khi cả hai lệnh đọc được
+    kết quả.
 
     ```sh
-    data-scaling/scripts/pg-session.sh result <command id của load aurora-writer>
-    data-scaling/scripts/pg-session.sh result <command id của load rds>
+    measure data-scaling/scripts/pg-session.sh result <command id của load aurora-writer> \
+      && measure data-scaling/scripts/pg-session.sh result <command id của load rds> \
+      && printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" measure-end \
+          >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"
     ```
 
     - Mong đợi, dán lại: các dòng `tps`, `number of failed transactions` và các dòng `pgbench ended with …` (mỗi lần
       failover làm rớt client).
-    - Bẫy: `command … still running` thì đọc lại sau.
+    - Bẫy: `command … still running` (exit 3, mốc chưa ghi) thì chạy lại khối sau vài phút.
 
 ### Phần `valkey/` (câu 3)
 
-1. **Kiểm account** như bước 1 của phần `postgres/`, rồi chép file mẫu (`shards = 2`).
+1. **Kiểm account** như bước 1 của phần `postgres/`, mốc `session-start` chỉ khi lệnh đọc account exit 0; rồi đọc file
+   biến đã chép ở [Điều kiện trước](#điều-kiện-trước) (`shards = 2`, cùng các dòng thay thế nếu có).
 
    ```sh
-   AWS_PROFILE=anhnv-stg aws sts get-caller-identity --no-cli-pager --query Account --output text \
-     --region ap-southeast-1
-   cp data-scaling/valkey/valkey.auto.tfvars.example data-scaling/valkey/valkey.auto.tfvars
+   AWS_PROFILE=anhnv-stg aws sts get-caller-identity --no-cli-pager --query Account --output text --region ap-southeast-1 \
+     && printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" session-start \
+       >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"
+   cat data-scaling/valkey/valkey.auto.tfvars
    ```
 
    - Mong đợi, dán lại: 12 số bằng `$SVP_AWS_STG_ACCOUNT_ID`; số khác thì dừng.
@@ -635,11 +841,15 @@ id: ghi lại để đọc bằng `result`.
      nguyên. Mọi dòng `will be created`.
    - Bẫy: như bước 4 của phần `postgres/`.
 
-4. **Apply** đúng file plan đã đọc.
+4. **Apply** đúng file plan đã đọc, giữa hai mốc `apply-start`, `apply-end`.
 
    ```sh
+   printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" apply-start \
+     >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"
    AWS_PROFILE=anhnv-stg terraform -chdir=data-scaling/valkey apply -input=false data-scaling-valkey.tfplan \
-     && rm data-scaling/valkey/data-scaling-valkey.tfplan
+     && rm data-scaling/valkey/data-scaling-valkey.tfplan \
+     && printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" apply-end \
+         >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"
    ```
 
    - Mong đợi, dán lại: `Apply complete!` cùng output `cme_configuration_endpoint`, `cmd_primary_endpoint`.
@@ -653,6 +863,8 @@ id: ghi lại để đọc bằng `result`.
    ```
 
    - Mong đợi: `No changes. Your infrastructure matches the configuration.`
+   - Bẫy: không apply dòng đổi nào. Chỉ `ami` của `module.loader.aws_instance.this` (`must be replaced`) là drift đã
+     biết: đo tiếp. Dòng khác (`access_string` của user là lỗi code mà test `valkey` phải bắt) thì dán plan.
 
 6. **Chờ SSM agent và kiểm công cụ trên loader** `svp-lab-ds-kv-loader`, như bước 7 của phần `postgres/`.
 
@@ -677,8 +889,8 @@ id: ghi lại để đọc bằng `result`.
    failover nhận).
 
    ```sh
-   data-scaling/scripts/kv-session.sh check
-   data-scaling/scripts/kv-session.sh groups
+   measure data-scaling/scripts/kv-session.sh check
+   measure data-scaling/scripts/kv-session.sh groups
    ```
 
    - Mong đợi, dán lại: toàn bộ output.
@@ -687,7 +899,7 @@ id: ghi lại để đọc bằng `result`.
    các db svp dùng, trên cả hai group.
 
    ```sh
-   data-scaling/scripts/kv-session.sh run client
+   measure data-scaling/scripts/kv-session.sh run client
    ```
 
    - Mong đợi, dán lại: toàn bộ output.
@@ -695,8 +907,8 @@ id: ghi lại để đọc bằng `result`.
 9. **Thông lượng nền**, mỗi group 60 s.
 
    ```sh
-   data-scaling/scripts/kv-session.sh run bench 60 cme
-   data-scaling/scripts/kv-session.sh run bench 60 cmd
+   measure data-scaling/scripts/kv-session.sh run bench 60 cme
+   measure data-scaling/scripts/kv-session.sh run bench 60 cmd
    ```
 
    - Mong đợi, dán lại: hai dòng `bench log: …` và các dòng theo phút.
@@ -708,15 +920,15 @@ id: ghi lại để đọc bằng `result`.
     ba shard và in `reshard time`; khi `reshard` trả về, đọc kết quả probe `cmd`, hai kết quả còn lại sau 1 800 s.
 
     ```sh
-    data-scaling/scripts/kv-session.sh start bench 1800 cme
-    data-scaling/scripts/kv-session.sh start probe 1800 cme 0001
-    data-scaling/scripts/kv-session.sh start probe 300 cmd
-    data-scaling/scripts/kv-session.sh failover cmd 0001
-    data-scaling/scripts/kv-session.sh reshard 3
-    data-scaling/scripts/kv-session.sh result <command id của probe cmd>
-    data-scaling/scripts/kv-session.sh result <command id của bench>
-    data-scaling/scripts/kv-session.sh result <command id của probe cme>
-    data-scaling/scripts/kv-session.sh groups
+    measure data-scaling/scripts/kv-session.sh start bench 1800 cme
+    measure data-scaling/scripts/kv-session.sh start probe 1800 cme 0001
+    measure data-scaling/scripts/kv-session.sh start probe 300 cmd
+    measure data-scaling/scripts/kv-session.sh failover cmd 0001
+    measure data-scaling/scripts/kv-session.sh reshard 3
+    measure data-scaling/scripts/kv-session.sh result <command id của probe cmd>
+    measure data-scaling/scripts/kv-session.sh result <command id của bench>
+    measure data-scaling/scripts/kv-session.sh result <command id của probe cme>
+    measure data-scaling/scripts/kv-session.sh groups
     ```
 
     - Mong đợi, dán lại: output của `reshard`, của ba `result` và `groups`. Khoá probe in kèm slot: so với slot của node
@@ -732,13 +944,21 @@ id: ghi lại để đọc bằng `result`.
     failover, một lần.
 
     ```sh
-    data-scaling/scripts/kv-session.sh start probe 300 cme 0001
-    data-scaling/scripts/kv-session.sh failover cme 0001
-    data-scaling/scripts/kv-session.sh result <command id của probe cme>
-    data-scaling/scripts/kv-session.sh events 60
+    measure data-scaling/scripts/kv-session.sh start probe 300 cme 0001
+    measure data-scaling/scripts/kv-session.sh failover cme 0001
+    ```
+
+    Sau 300 s, đọc kết quả và sự kiện, hết đo: mốc `measure-end` chỉ ghi khi đọc được cả hai.
+
+    ```sh
+    measure data-scaling/scripts/kv-session.sh result <command id của probe cme> \
+      && measure data-scaling/scripts/kv-session.sh events 60 \
+      && printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" measure-end \
+          >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"
     ```
 
     - Mong đợi, dán lại: kết quả và sự kiện (gồm cả failover của `cmd` ở bước 10).
+    - Bẫy: `command … still running` (exit 3, mốc chưa ghi) thì chạy lại khối sau một phút.
 
 ### Phần local: partition `timeline` (câu 5)
 
@@ -746,11 +966,15 @@ Chạy trên máy, không AWS, không mạng trong container; cần Docker, kho�
 dựng container `svp-lab-ds-partition` từ image PostgreSQL 17 ghim digest, nạp dữ liệu, đo bốn lượt, `EXPLAIN`, in bảng
 kết quả, rồi xoá container và volume khi thoát. Mặc định 20 000 user, 50 follow mỗi user, 300 video mỗi ngày.
 
+Phần này không phải buổi trên account: không mốc, không trần giờ, không phí AWS. Output vào một file của
+`.session/local/` (git bỏ qua), thư mục mà phép kiểm một buổi một account-ngày không đọc (`find -maxdepth 1`):
+
 ```sh
-data-scaling/scripts/partition.sh
+mkdir -p .session/local && data-scaling/scripts/partition.sh 2>&1 \
+  | tee ".session/local/data-scaling-partition-$(date -u +%Y%m%dT%H%M%SZ).txt"
 ```
 
-- Mong đợi, dán lại: toàn bộ output.
+- Mong đợi, dán lại: toàn bộ output; file giữ bảng kết quả cho ADR.
 - Bẫy: script dừng với `a container or volume named svp-lab-ds-partition exists` khi một lần chạy khác đang chạy hay bị
   cắt giữa chừng: lệnh xoá in ngay trong thông báo. Máy bận việc khác làm số tuyệt đối nhiễu: chạy khi máy rảnh.
 
@@ -780,14 +1004,63 @@ Mỗi thay đổi dưới đây đi qua plan, apply theo cùng khuôn với ph�
   `aws_elasticache_*`. Lệnh `start` đang chạy (mật khẩu của `valkey-benchmark` nằm trên argv) kết nối lại sẽ lỗi: xoay
   khi không còn lệnh nào chạy, rồi thử `run probe 5 cmd`.
 
+### Lỗi apply đã biết
+
+Khuôn chung (apply đỏ giữa chừng, import trên state local) ở [Khi apply lỗi giữa
+chừng](../docs/terraform-commands.md#khi-apply-lỗi-giữa-chừng). Phần đã tạo vẫn tính tiền theo giờ, nên "sang gỡ" là
+[Dọn dẹp](#dọn-dẹp) ngay, không chờ mốc gỡ.
+
+| Lỗi | Nghĩa | Làm gì |
+| --- | --- | --- |
+| Plan: `Invalid value for variable` kèm `account_id must be the 12 digits of an AWS account id.`, hay `AWS account ID not allowed` | `SVP_AWS_STG_ACCOUNT_ID` chưa export (Terraform nhận chuỗi rỗng) hay sai dạng, hay profile đăng nhập account khác | Export đúng biến, kiểm account như bước 1, plan lại |
+| `ExpiredToken`, `Error when retrieving token from sso` | Phiên SSO hết hạn | `aws sso login` như [Điều kiện trước](#điều-kiện-trước), chạy lại lệnh vừa đỏ |
+| Plan: `proxy = true needs aurora = true`, hay `must be db.t4g.medium or db.t4g.large` và các lỗi validation khác | Dòng sai trong `postgres.auto.tfvars` hay `valkey.auto.tfvars` | Sửa dòng đó theo giá trị ở [Điều kiện trước](#điều-kiện-trước), plan lại |
+| Apply: `Unsupported` kèm `t4g.small` `is not supported in your requested Availability Zone` ở `module.loader` | AZ đầu thiếu `t4g.small` (lệnh kiểm loại instance chưa chạy, hay API đổi) | Sang gỡ; đổi AZ là sửa module `network` bằng PR |
+| Apply: `RDS does not support creating a DB instance with the following combination` ở `module.aurora` hay `module.rds` | Region không nhận class hay version của phần đó | Ghi `aurora_instance_class`, `aurora_engine_major_version`, `rds_instance_class` hay `rds_engine_major_version` như [Điều kiện trước](#điều-kiện-trước), plan lại, apply phần còn lại |
+| Apply ở `module.valkey`: `InvalidParameterValue` hay `InvalidParameterCombination` nhắc `cache.t4g.micro` | Region không nhận loại node (không có API để kiểm trước) | Ghi `node_type = "cache.t4g.small"` vào `valkey.auto.tfvars`, plan lại, apply; phí node gấp đôi theo trang giá ở [Chi phí](#chi-phí) |
+| Apply ở `module.valkey`: version hay họ parameter group `valkey9` không có | Region chưa có Valkey 9.1 | Ghi `engine_version` như [Điều kiện trước](#điều-kiện-trước), plan lại, apply |
+| Apply ở `module.rds_proxy[0]`: `aws_db_proxy_target` đỏ hay quá hạn chờ target | Proxy không nhận version của cluster, hay không đọc được secret (quyền của role, rào của tổ chức) | Dán đủ dòng lỗi; đặt `proxy = false`, plan lại, apply: buổi đo tiếp không có proxy (câu 2 để trống, bước 12 bỏ `proxy`, bước 14 bỏ burst qua proxy) |
+| `explicit deny in a service control policy` hay `in a resource control policy`, lúc apply hay lúc đo | Rào của tổ chức chặn một luồng (ý "Qua rào của tổ chức" ở [Thiết kế](#thiết-kế)) | Sang gỡ, dán đủ dòng lỗi: sửa ở `svp-infra` hay code của bài, buổi sau |
+| `already exists`: `DBClusterAlreadyExistsFault`, `DBInstanceAlreadyExists`, `ReplicationGroupAlreadyExists`, `EntityAlreadyExists`, `ResourceExistsException` ở tài nguyên `svp-lab-ds-*` | Lượt apply đỏ trước của chính buổi đã tạo nó mà state chưa ghi; hay sót từ buổi trước | Cùng buổi: import theo [Import tài nguyên đã có](../docs/terraform-commands.md#import-tài-nguyên-đã-có). Từ buổi trước: sang gỡ; sweep của bài liệt kê chỗ sót |
+| Bước 6 của `postgres/`, bước 5 của `valkey/`: dòng đổi khác drift đã biết | Lỗi code: thuộc tính AWS lưu theo dạng khác code viết | Không apply; dán plan, sửa bằng PR sau buổi; đo tiếp |
+| Bước 7 của `postgres/`, bước 6 của `valkey/`: không dòng `Online` hay thiếu công cụ sau 10 phút | Loader không ra được Internet (route, IPv4 công khai), role thiếu `AmazonSSMManagedInstanceCore`, hay `dnf` lỗi | Dán output; sang gỡ |
+| Lệnh đo: `command … ended Failed` kèm lỗi của `pg.sh` hay `kv.sh` | Endpoint chưa sẵn, phần đang tắt, hay mật khẩu đã xoay khi lệnh `start` còn chạy | Đọc stderr; `pg-session.sh endpoints` hay `kv-session.sh groups`, chạy lại bước; đỏ lần nữa thì dán, đo bước sau |
+| Dọn dẹp: `DependencyViolation` ở security group hay subnet `svp-lab-ds-*` | Network interface của proxy hay node chưa được AWS nhả | Chờ 5 phút, plan `-destroy` lại cùng root |
+| Dọn dẹp: `InvalidDBClusterStateFault` hay `InvalidDBInstanceState` | Instance đang failover hay reboot | Chờ `available` (`pg-session.sh endpoints` in đủ), plan `-destroy` lại |
+| Tới mốc gỡ | Buổi chạm trần giờ | Sang gỡ, số đo dở ghi như vậy |
+
+Import cluster Aurora khi dòng `already exists` là `DBClusterAlreadyExistsFault` (id là `cluster_identifier`). Module `aurora`,
+`rds`, `rds_proxy` có `count` nên địa chỉ mang `[0]`. Lệnh chỉ đọc in đúng id; không in gì thì không import, plan lại:
+
+```sh
+addr='module.aurora[0].aws_rds_cluster.this'
+id=svp-lab-ds-aurora
+AWS_PROFILE=anhnv-stg aws rds describe-db-clusters --no-cli-pager --region ap-southeast-1 \
+  --db-cluster-identifier "$id" --query 'DBClusters[].DBClusterIdentifier' --output text
+```
+
+Loại khác thì đổi `addr` và `id` theo id import của tài liệu provider: `aws_db_instance` (`DBInstanceAlreadyExists`) là
+`identifier`, `aws_elasticache_replication_group` (`ReplicationGroupAlreadyExists`) là `replication_group_id`, `aws_iam_role`
+(`EntityAlreadyExists`) là tên role, `aws_secretsmanager_secret` (`ResourceExistsException`) là ARN của secret.
+
+Rồi ghi `import.tf`, plan, apply theo [Import tài nguyên đã có](../docs/terraform-commands.md#import-tài-nguyên-đã-có)
+với root `data-scaling/postgres`, slug `data-scaling`.
+
 ## Dọn dẹp
 
-Chạy đủ năm bước trước khi kết thúc buổi, kể cả khi buổi dừng giữa chừng; bước 1, 2 cho mọi root đã dựng.
+Chạy đủ các bước trước khi kết thúc buổi, kể cả khi buổi dừng giữa chừng (apply lỗi giữa chừng: mục
+[Khi apply lỗi giữa chừng](../docs/terraform-commands.md#khi-apply-lỗi-giữa-chừng)). Mỗi buổi gỡ đúng root của buổi; hai
+root không phụ thuộc nhau, nên không có thứ tự gỡ giữa chúng. Khuôn chung ở [Quét sót cuối buổi][sc-sweep].
 
-1. **Gỡ root `postgres/`** bằng plan `-destroy`, đọc rồi apply đúng file đó. Lệnh `start` còn chạy trên loader dừng theo
-   loader. Database xoá không snapshot cuối, xoá automated backup; secret xoá ngay.
+1. **Gỡ root của buổi** bằng plan `-destroy`, đọc rồi apply đúng file đó, giữa hai mốc `destroy-start`, `destroy-end`.
+   Lệnh `start` còn chạy trên loader dừng theo loader. Database xoá không snapshot cuối, xoá automated backup; node
+   Valkey không snapshot; secret xoá ngay.
+
+   Buổi của `postgres/`:
 
    ```sh
+   printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" destroy-start \
+     >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"
    AWS_PROFILE=anhnv-stg \
    TF_VAR_account_id="$SVP_AWS_STG_ACCOUNT_ID" \
      terraform -chdir=data-scaling/postgres plan -destroy -input=false -out=data-scaling-postgres-destroy.tfplan
@@ -800,17 +1073,21 @@ Chạy đủ năm bước trước khi kết thúc buổi, kể cả khi buổi 
 
    ```sh
    AWS_PROFILE=anhnv-stg terraform -chdir=data-scaling/postgres apply -input=false data-scaling-postgres-destroy.tfplan \
-     && rm data-scaling/postgres/data-scaling-postgres-destroy.tfplan
+     && rm data-scaling/postgres/data-scaling-postgres-destroy.tfplan \
+     && printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" destroy-end \
+         >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"
    ```
 
    - Mong đợi, dán lại: `Plan: 0 to add, 0 to change, N to destroy.`, N bằng số tài nguyên đang có: số `to add` của bước
      4, cộng trừ các phần bật tắt giữa buổi; rồi `Destroy complete!`.
    - Bẫy: N nhỏ hơn thì một phần chưa từng tạo (apply lỗi giữa chừng) hay đã bị xoá tay; đọc danh sách trước khi apply.
 
-2. **Gỡ root `valkey/`** cùng khuôn. `shards` trong `valkey.auto.tfvars` đã bằng số shard thật (bước 10 của phần
+   Buổi của `valkey/`: cùng khuôn. `shards` trong `valkey.auto.tfvars` đã bằng số shard thật (bước 10 của phần
    `valkey/`), nên plan không đòi đổi gì trước khi xoá.
 
    ```sh
+   printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" destroy-start \
+     >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"
    AWS_PROFILE=anhnv-stg \
    TF_VAR_account_id="$SVP_AWS_STG_ACCOUNT_ID" \
      terraform -chdir=data-scaling/valkey plan -destroy -input=false -out=data-scaling-valkey-destroy.tfplan
@@ -823,64 +1100,95 @@ Chạy đủ năm bước trước khi kết thúc buổi, kể cả khi buổi 
 
    ```sh
    AWS_PROFILE=anhnv-stg terraform -chdir=data-scaling/valkey apply -input=false data-scaling-valkey-destroy.tfplan \
-     && rm data-scaling/valkey/data-scaling-valkey-destroy.tfplan
+     && rm data-scaling/valkey/data-scaling-valkey-destroy.tfplan \
+     && printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" destroy-end \
+         >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"
    ```
 
    - Mong đợi, dán lại: `Plan: 0 to add, 0 to change, N to destroy.` với N bằng số `to add` của bước 3, rồi
      `Destroy complete!`.
 
-3. **Quét sót**, chỉ đọc.
+2. **Quét sót của bài**, chỉ đọc; script từ chối khi profile đăng nhập account khác `SVP_AWS_STG_ACCOUNT_ID`.
 
    ```sh
    data-scaling/scripts/sweep.sh
    ```
 
    - Mong đợi, dán lại: mọi dòng `none` và `sweep: nothing left`.
-   - Bẫy: dòng `ERROR` là một danh sách không đọc được (thường do phiên đăng nhập của profile hết hạn): đăng nhập lại
-     rồi quét lại. Có dòng `LEFT` thì xoá thứ đó rồi quét lại.
+   - Bẫy: dòng `ERROR` là một danh sách không đọc được (thường do phiên đăng nhập của profile hết hạn): chưa biết sạch
+     hay không, đăng nhập lại rồi quét lại. Dòng `LEFT` của mục log group với `/aws/rds/proxy/svp-lab-ds-proxy` là việc
+     của bước 3; dòng `LEFT` khác thì xoá thứ đó rồi quét lại, chưa sang bước 4.
 
-4. **Xoá log group của RDS Proxy.** Proxy tự tạo log group `/aws/rds/proxy/…` mà gỡ root không xoá; sweep in tên nó
-   dưới dòng `LEFT` của mục log group. Xoá đúng tên in ra, rồi quét lại.
+3. **Xoá log group của RDS Proxy** (buổi của `postgres/`). Proxy tự tạo log group `/aws/rds/proxy/…` mà gỡ root không
+   xoá; sweep in tên nó dưới dòng `LEFT` của mục log group. Xoá đúng tên in ra.
 
    ```sh
    AWS_PROFILE=anhnv-stg aws logs delete-log-group --no-cli-pager --log-group-name '<tên log group sweep in ra>' \
      --region ap-southeast-1
-   data-scaling/scripts/sweep.sh
    ```
 
-   - Mong đợi, dán lại: `sweep: nothing left`.
+4. **Quét sót của bài rồi của đường chính** cho account `svp-stg`: sweep của đường chính đọc mọi tài nguyên tag
+   `Project=svp` ở hai region, cả của bài. Khối chỉ ghi mốc `sweep-ok` khi cả hai exit 0; một lượt còn liệt kê tài
+   nguyên thì xoá theo lệnh nó in rồi chạy lại khối.
 
-5. **Xoá state local, file plan còn sót và thư mục buổi.** State không giữ mật khẩu (write-only) nhưng giữ account ID,
-   ARN, endpoint và IP; thư mục buổi giữ bản văn bản của plan. Xoá thư mục buổi sau khi đã chép số đo của mục
-   [Sau buổi](#sau-buổi). File `*.auto.tfvars` chỉ giữ biến bật tắt, `shards`, `password_version`, gitignore; giữ hay
-   xoá đều được.
+   ```sh
+   data-scaling/scripts/sweep.sh \
+     && (cd ../infra && aws/scripts/sweep.sh stg) \
+     && printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" sweep-ok \
+         >> "${SVP_LAB_SESSION_DIR:?}/timeline.tsv"
+   ```
+
+   - Mong đợi, dán lại: dòng cuối của mỗi lượt, `sweep: nothing left` rồi dòng `ok` của đường chính.
+
+5. **Xoá file Terraform của buổi** khi bước 4 ghi được `sweep-ok`: state local và file plan còn sót của root vừa gỡ. Mất
+   state khi còn tài nguyên thì Terraform không còn biết chúng, chỉ còn cách xoá tay. State không giữ mật khẩu
+   (write-only) nhưng giữ account ID, ARN, endpoint và IP. Thư mục buổi giữ tới bước cuối của [Sau buổi](#sau-buổi).
+   File `*.auto.tfvars` chỉ giữ biến bật tắt, `shards`, `password_version` và dòng thay thế, gitignore: giữ hay xoá đều
+   được.
+
+   Buổi của `postgres/`:
 
    ```sh
    rm -f data-scaling/postgres/terraform.tfstate data-scaling/postgres/terraform.tfstate.backup \
-     data-scaling/postgres/*.tfplan data-scaling/valkey/terraform.tfstate \
-     data-scaling/valkey/terraform.tfstate.backup data-scaling/valkey/*.tfplan
-   rm -rf "${SVP_LAB_SESSION_DIR:?}"
+     data-scaling/postgres/*.tfplan
    ```
 
-   - Bẫy: sweep chưa in `sweep: nothing left` thì chưa xoá state.
+   Buổi của `valkey/`:
+
+   ```sh
+   rm -f data-scaling/valkey/terraform.tfstate data-scaling/valkey/terraform.tfstate.backup data-scaling/valkey/*.tfplan
+   ```
 
 ## Sau buổi
 
-Ghi lại, từ output đã dán:
+Không viết kết luận vào trang này trước buổi. Sau mỗi buổi:
 
-- Phần `postgres/`: độ trễ replica và metric (bước 10), p95 đọc (bước 11), cửa sổ lỗi và số lần lỗi của failover Aurora
-  qua writer endpoint, proxy và instance endpoint (bước 12), của reboot có failover RDS (bước 13), số kết nối của hai
-  burst (bước 14), số giao dịch lỗi của tải (bước 15).
-- Phần `valkey/`: output `client` (bước 8), thông lượng nền (bước 9), thời gian reshard, cửa sổ lỗi và thông lượng
-  trong lúc reshard, failover `cmd` (bước 10), failover `cme` (bước 11).
-- Phần local: bảng kết quả của `partition.sh`.
-- Thời gian thật của dựng, đo và gỡ mỗi phần, thay số ước tính ở bảng đầu trang và [Chi phí](#chi-phí); phí thật
-  của buổi trên Cost Explorer khi số đã cập nhật, so với [Chi phí](#chi-phí).
+- **Số đo cần ghi**, từ `measure.txt` của thư mục buổi, kèm giờ UTC của từng dòng `#`. Phần `postgres/`: độ trễ replica
+  và metric (bước 10), p95 đọc (bước 11), cửa sổ lỗi và số lần lỗi của failover Aurora qua writer endpoint, proxy và
+  instance endpoint (bước 12), của reboot có failover RDS (bước 13), số kết nối của hai burst (bước 14), số giao dịch
+  lỗi của tải (bước 15). Phần `valkey/`: output `client` (bước 8), thông lượng nền (bước 9), thời gian reshard, cửa sổ
+  lỗi và thông lượng trong lúc reshard, failover `cmd` (bước 10), failover `cme` (bước 11). Phần local: bảng kết quả
+  trong file của `.session/local/`.
+- **Thời gian của buổi:** dán `timeline.tsv` của thư mục buổi; phút dựng (`apply-start` → `apply-end`), đo (`apply-end`
+  → `measure-end`), gỡ (`destroy-start` → `destroy-end`) thay số ước tính ở hàng `Thời gian` của bảng tóm tắt và ở
+  [Chi phí](#chi-phí), rồi tính lại trần giờ, mốc gỡ của root đó.
+- **Phí thật**, 24–48 giờ sau buổi, theo [Đo phí thật][sc-cost] với `SVP_AWS_STG_ACCOUNT_ID` (terminal mới thì export lại
+  `SVP_LAB_SESSION_DIR` đúng thư mục của buổi: ngày của buổi lấy từ tên nó). Cộng các dòng, trừ phí giữ mỗi ngày của
+  `svp-stg`, so với ≤ 1,43 USD (`postgres/`) hay ≤ 0,48 USD (`valkey/`) mỗi buổi ở [Chi phí](#chi-phí); dòng GuardDuty
+  tách riêng (phí ẩn). Tỉ lệ I/O trên tổng chi Aurora của buổi `postgres/` là số của câu 5 ở
+  [Ôn SAP-C03](#5-aurora-standard-hay-io-optimized-task-34).
+- **Trang giấy:** thêm số đo vào [`docs/data-tier-options.md`](docs/data-tier-options.md) khi số đổi cách chọn ở đó.
+- **ADR mới ở `svp-backend`**, sau buổi thứ hai, nhận kết luận, đầu vào để quyết lại
+  [ADR-0057](https://github.com/anhnvcoder/svp-backend/blob/main/docs/adr/0057-postgres17-verify-full.md) §5, §7 (một RDS
+  instance, không proxy) và [ADR-0053](https://github.com/anhnvcoder/svp-backend/blob/main/docs/adr/0053-msk-elasticache-valkey.md)
+  §7 (Valkey cluster mode tắt), với `measure.txt`, `timeline.tsv` của hai buổi, file của phần local và phí thật ở phụ lục
+  số đo; README này thêm mục kết luận trỏ tới ADR đó.
+- **Xoá thư mục buổi**, bước cuối cùng: chỉ khi `measure.txt`, `timeline.tsv` và phí thật của buổi đã chép vào phụ lục số
+  đo của ADR (buổi trả tiền không đo lại được).
 
-Kết luận vào ADR mới của `svp-backend`, đầu vào để quyết lại
-[ADR-0057](https://github.com/anhnvcoder/svp-backend/blob/main/docs/adr/0057-postgres17-verify-full.md) §5, §7 (một RDS
-instance, không proxy) và [ADR-0053](https://github.com/anhnvcoder/svp-backend/blob/main/docs/adr/0053-msk-elasticache-valkey.md)
-§7 (Valkey cluster mode tắt). README này không viết kết luận trước buổi.
+  ```sh
+  rm -rf "${SVP_LAB_SESSION_DIR:?}"
+  ```
 
 ## Ôn SAP-C03
 
@@ -1031,9 +1339,11 @@ make lock DIRS=data-scaling/valkey  # only when the root changes its providers
 
 ## Tham chiếu
 
-- `postgres/`: root phần Postgres, ba biến `aurora`, `rds`, `proxy`, `password_version`; user data của loader
-  (`user-data.sh.tftpl`), `postgres.auto.tfvars.example`.
-- `valkey/`: root phần Valkey, biến `shards`, `password_version`; user data của loader, `valkey.auto.tfvars.example`.
+- `postgres/`: root phần Postgres, ba biến `aurora`, `rds`, `proxy`, `password_version`, class và version
+  (`aurora_instance_class`, `aurora_engine_major_version`, `rds_instance_class`, `rds_engine_major_version`); user data
+  của loader (`user-data.sh.tftpl`), `postgres.auto.tfvars.example`.
+- `valkey/`: root phần Valkey, biến `shards`, `password_version`, `node_type`, `engine_version`; user data của loader,
+  `valkey.auto.tfvars.example`.
 - `modules/network/`: VPC /20, một subnet public cho loader, hai subnet data ở hai AZ không route ra ngoài.
 - `modules/loader/`: EC2 loader, IMDSv2, không SSH, không inbound, egress 443 và cổng dữ liệu trong VPC, role SSM và đọc
   đúng secret.
@@ -1156,6 +1466,23 @@ Tài liệu AWS đọc 2026-11-18, trừ dòng ghi ngày khác.
 - [N36] Amazon Aurora, Amazon Aurora storage (I/O-Optimized giảm chi phí khi I/O từ 25 % tổng chi Aurora; từ Standard
   sang I/O-Optimized mỗi 30 ngày một lần), đọc 2026-11-22:
   <https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/Aurora.Overview.StorageReliability.html>
+- [N37] AWS Organizations, Resource control policies ("RCPs do not apply to AWS managed keys for AWS Key Management
+  Service"; danh sách dịch vụ RCP áp lên, không có RDS hay ElastiCache), đọc 2026-12-02:
+  <https://docs.aws.amazon.com/organizations/latest/userguide/orgs_manage_policies_rcps.html>
+- [N38] IAM, AWS global condition context keys, `aws:SourceOrgID` (có trong request khi service principal gọi thay một
+  tài nguyên của account thành viên của tổ chức), đọc 2026-12-02:
+  <https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_condition-keys.html>
+- [N39] Amazon EC2 instance type quotas (`Running On-Demand Standard (A, C, D, H, I, M, R, T, Z) instances`, mặc định 5
+  vCPU) và Amazon VPC quotas (`VPCs per Region`, mặc định 5), đọc 2026-12-02:
+  <https://docs.aws.amazon.com/ec2/latest/instancetypes/ec2-instance-quotas.html>,
+  <https://docs.aws.amazon.com/vpc/latest/userguide/amazon-vpc-limits.html>
+- [N40] Amazon RDS, Quotas in Amazon RDS (`DB instances` 40, tính cả instance Aurora; `DB clusters` 40; `Proxies` 20),
+  đọc 2026-12-02: <https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/CHAP_Limits.html>
+- [N41] Amazon GuardDuty, RDS Protection (sự kiện đăng nhập của Aurora PostgreSQL và RDS for PostgreSQL 17), đọc
+  2026-12-02: <https://docs.aws.amazon.com/guardduty/latest/ug/rds-protection.html>
+- [N42] Amazon ElastiCache, Quotas (`Nodes per Region` 300, `Nodes per cluster (cluster mode enabled)` 90,
+  `Users per Region` 2000, `User groups per Region` 200), đọc 2026-12-02:
+  <https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/quota-limits.html>
 
 Giá đọc 2026-11-18 (file Price List bulk công khai, bản 2026-11-13 của AmazonRDS, và trang giá):
 
@@ -1183,3 +1510,18 @@ Giá đọc 2026-11-18 (file Price List bulk công khai, bản 2026-11-13 của 
 - [P11] Amazon ElastiCache pricing (node on-demand tính từ lúc `available` tới khi xoá, giờ lẻ tính tròn giờ;
   Serverless tối thiểu 100 MB với Valkey, ECPU, chuyển dữ liệu giữa AZ):
   <https://aws.amazon.com/elasticache/pricing/>
+- [P12] AmazonGuardDuty `ap-southeast-1`, đọc 2026-12-02 (usage type `APS1-PaidRDSvCPUMonitored`,
+  `APS1-PaidEventsAnalyzed`, `APS1-PaidEventsAnalyzed-Bytes`):
+  <https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonGuardDuty/current/ap-southeast-1/index.json>; GuardDuty
+  pricing: <https://aws.amazon.com/guardduty/pricing/>
+
+[sc-state]: ../docs/session-checks.md#trạng-thái-account-trước-buổi
+[sc-types]: ../docs/session-checks.md#kiểm-loại-instance-và-version
+[sc-plugin]: ../docs/session-checks.md#plugin-session-manager
+[sc-mark]: ../docs/session-checks.md#mốc-thời-gian-của-buổi
+[sc-cap]: ../docs/session-checks.md#trần-giờ-và-mốc-gỡ
+[sc-sweep]: ../docs/session-checks.md#quét-sót-cuối-buổi
+[sc-cost]: ../docs/session-checks.md#đo-phí-thật
+[sc-hidden]: ../docs/session-checks.md#phí-ẩn-của-nền-tổ-chức
+[infra-org]: https://github.com/anhnvcoder/svp-infra/blob/main/aws/modules/org-policies/main.tf
+[infra-elasticache]: https://github.com/anhnvcoder/svp-infra/blob/main/aws/modules/elasticache/main.tf

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Leftover sweep of the serverless-variant lab after terraform destroy, on the learner's machine with profile
 # anhnv-stg: lists, read-only, what still carries tag Lab=serverless-variant or the prefix svp-lab-sls in
-# ap-southeast-1 and in IAM. Every list should be empty; the script exits 1 when one is not.
-# Usage: scripts/sweep.sh
+# ap-southeast-1 and in IAM. Every list should be empty; the script exits 1 when one is not or could not be read.
+# Usage: SVP_AWS_STG_ACCOUNT_ID=<id> scripts/sweep.sh
 set -euo pipefail
 export AWS_PAGER=""
 
@@ -11,6 +11,11 @@ readonly region=ap-southeast-1
 readonly lab=svp-lab-sls
 found=0
 failed=0
+
+fail() {
+  echo "sweep: $*" >&2
+  exit 1
+}
 
 aws_() {
   aws --profile "${profile}" --region "${region}" "$@"
@@ -34,6 +39,14 @@ list() {
     printf 'none  %s\n' "${title}"
   fi
 }
+
+# Empty lists from another account would read as a clean svp-stg.
+[[ ${SVP_AWS_STG_ACCOUNT_ID:-} =~ ^[0-9]{12}$ ]] ||
+  fail "export SVP_AWS_STG_ACCOUNT_ID=<the 12 digits of account svp-stg> first (never in a file)"
+account=$(aws_ sts get-caller-identity --query Account --output text) || fail "sts get-caller-identity"
+if [[ "${account}" != "${SVP_AWS_STG_ACCOUNT_ID}" ]]; then
+  fail "profile ${profile} signs in to ${account}, not to SVP_AWS_STG_ACCOUNT_ID"
+fi
 
 list "resources tagged Lab=serverless-variant" aws_ resourcegroupstaggingapi get-resources \
   --tag-filters Key=Lab,Values=serverless-variant --query 'ResourceTagMappingList[].ResourceARN' --output text

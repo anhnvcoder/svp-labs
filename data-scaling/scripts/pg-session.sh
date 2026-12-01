@@ -173,8 +173,9 @@ cmd_result() {
   id=$(instance)
   status "$1" "$id" || rc=$?
   [ "$rc" != 4 ] || fail "the loader $id has no command $1: use the id that start printed"
-  [ "$rc" != 3 ] || echo "command $1 still running at $(utc "$(now)"); read it again later"
-  [ "$rc" = 3 ] || return "$rc"
+  # Exit 3 while it runs: a step chained on the result with && goes on only once the numbers are in.
+  [ "$rc" != 3 ] || { echo "command $1 still running at $(utc "$(now)"); read it again later" >&2; return 3; }
+  return "$rc"
 }
 
 cmd_endpoints() {
